@@ -72,12 +72,6 @@ interface SkillLocator {
   readonly directory: string
 }
 
-/** 目录列表项：技能名 + 技能根目录。 */
-interface SkillEntry {
-  readonly name: string
-  readonly directory: string
-}
-
 /** 解析出的 frontmatter 关键字段与去掉 frontmatter 的正文。 */
 interface ParsedSkill {
   readonly name: string
@@ -167,12 +161,12 @@ async function listSkills(
   options: LookupOptions,
 ): Promise<readonly SkillCandidate[]> {
   throwIfAborted(lifecycle, options.signal)
-  const entries = readSkillEntries()
   const candidates: SkillCandidate[] = []
-  for (const entry of entries) {
+  for (const directory of readSkillDirectories()) {
     throwIfAborted(lifecycle, options.signal)
-    const parsed = readParsedSkill(entry.directory)
+    const parsed = readParsedSkill(directory)
     if (parsed === undefined) continue
+    const file = path.join(directory, SKILL_FILE)
     candidates.push({
       name: parsed.name,
       description: parsed.description,
@@ -180,9 +174,9 @@ async function listSkills(
       source: PROVIDER_SOURCE,
       provider: PROVIDER_NAME,
       rank: PROVIDER_RANK,
-      locator: { file: path.join(entry.directory, SKILL_FILE), directory: entry.directory },
-      path: path.join(entry.directory, SKILL_FILE),
-      resourceBase: { kind: 'directory', path: entry.directory },
+      locator: { file, directory },
+      path: file,
+      resourceBase: { kind: 'directory', path: directory },
     })
   }
   return candidates.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
@@ -217,10 +211,10 @@ async function loadSkill(
 }
 
 /**
- * 列出包内 `skills/` 下的技能目录。
- * @returns 目录名与绝对路径；`skills/` 不存在（包残缺 / 未 prepack）时返回空表而不是抛错。
+ * 列出包内 `skills/` 下的技能目录（绝对路径）。
+ * @returns 技能目录绝对路径；`skills/` 不存在（包残缺 / 未 prepack）时返回空表而不是抛错。
  */
-function readSkillEntries(): SkillEntry[] {
+function readSkillDirectories(): string[] {
   let dirents
   try {
     dirents = readdirSync(SKILLS_ROOT, { withFileTypes: true, encoding: 'utf8' })
@@ -228,12 +222,12 @@ function readSkillEntries(): SkillEntry[] {
     if (isAbsent(error)) return []
     throw error
   }
-  const entries: SkillEntry[] = []
+  const directories: string[] = []
   for (const dirent of dirents) {
     if (!dirent.isDirectory()) continue
-    entries.push({ name: dirent.name, directory: path.join(SKILLS_ROOT, dirent.name) })
+    directories.push(path.join(SKILLS_ROOT, dirent.name))
   }
-  return entries
+  return directories
 }
 
 function readParsedSkill(directory: string): ParsedSkill | undefined {
