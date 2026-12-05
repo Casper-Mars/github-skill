@@ -1,0 +1,6 @@
+HTTP/2.0 200 OK
+X-RateLimit-Remaining: 4999
+X-RateLimit-Reset: 1767225600
+Content-Type: application/json
+
+{"data":{"repository":{"nameWithOwner":"acme/demo","pullRequest":{"number":42,"reviewThreads":{"totalCount":3,"pageInfo":{"hasNextPage":true,"endCursor":"CURSOR_PAGE_1"},"nodes":[{"id":"RT_1","isResolved":false,"isOutdated":false,"path":"src/cache.ts","line":12,"comments":{"totalCount":1,"nodes":[{"author":{"login":"alice"},"createdAt":"2026-01-02T03:04:05Z","body":"这里要不要加个空值保护？"}]}},{"id":"RT_2","isResolved":true,"isOutdated":true,"path":"src/warm.ts","line":7,"comments":{"totalCount":1,"nodes":[{"author":{"login":"bob"},"createdAt":"2026-01-03T04:05:06Z","body":"已修"}]}}]}}}}}

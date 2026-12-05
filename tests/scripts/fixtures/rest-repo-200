@@ -1,0 +1,6 @@
+HTTP/2.0 200 OK
+X-RateLimit-Remaining: 4999
+X-RateLimit-Reset: 1767225600
+Content-Type: application/json
+
+{"id":1001,"name":"demo","full_name":"acme/demo","private":false,"visibility":"public","default_branch":"main","fork":false,"permissions":{"admin":false,"maintain":false,"push":true,"triage":true,"pull":true}}

@@ -1,8 +1,8 @@
 name: ci
 
 # 判据：《github-skill 多宿主适配技术方案 v1.0》§8「CI 三道断言的判定标准」。
-# 本 workflow 覆盖 L1（内容规约）与 L2（清单 parity，含 L2-6 生成物边界）两道；L3（脚本测试）属后续卡。
-# 两道都是阻断级：任一红，PR 不可合、tag 不可打。摘要只贴前 5 条命中。
+# 本 workflow 覆盖 L1（内容规约）/ L2（清单 parity，含 L2-6 生成物边界）/ L3（脚本测试）三道。
+# 三道都是阻断级：任一红，PR 不可合、tag 不可打。摘要只贴前 5 条命中。
 #
 # L2-6（包内 skills/ 与源 skills/ 目录树哈希一致）在 CI 上必须能真失败，所以 l2 job 先装依赖、
 # 跑 prepack 把生成物做出来，再带 --require-generated 跑 parity（缺生成物即失败，不是 skip）。
@@ -82,6 +82,55 @@ jobs:
               echo ''
               echo '```'
               head -n 5 parity.stdout
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+  l3-script-tests:
+    name: L3 script tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin node（该版本原生执行 .mts，不需要 build 步骤与额外 loader）
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: Pin pnpm（与 root package.json 的 packageManager 一致，防止换版本重写 lockfile）
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+      - name: 确保 shellcheck 存在（L3-1 是阻断项：缺工具即失败，不 skip）
+        shell: bash
+        run: |
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --version
+          else
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+            shellcheck --version
+          fi
+      - name: L3 脚本测试（stub gh 场景矩阵 + shellcheck；不访问真实 GitHub）
+        shell: bash
+        run: |
+          status=0
+          pnpm run test:scripts > l3.stdout 2> l3.stderr || status=$?
+          cat l3.stderr >&2 || true
+          cat l3.stdout
+          {
+            echo '### L3 script tests'
+            echo ''
+            if [ "$status" -eq 0 ]; then
+              echo '通过：L3 OK'
+              echo ''
+              echo '```'
+              grep -E '^L3 (shellcheck|场景矩阵|OK)' l3.stdout || true
+              echo '```'
+            else
+              echo '失败，前 5 条命中：'
+              echo ''
+              echo '```'
+              grep -E '^L3 ' l3.stdout | head -n 5
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
