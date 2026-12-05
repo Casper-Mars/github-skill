@@ -1,0 +1,12 @@
+{
+  "name": "casper-mars-github-skill",
+  "owner": {
+    "name": "Casper-Mars"
+  },
+  "plugins": [
+    {
+      "name": "github-skill",
+      "source": "./"
+    }
+  ]
+}
