@@ -2,23 +2,36 @@
 /**
  * L2 清单 parity 校验（tools/check-parity.mts）
  *
- * 判据：《github-skill 多宿主适配技术方案 v1.0》§8「L2 清单 parity」L2-1..L2-5，
- *       字段清单见 §4.4①②③④⑤，版本三元组见 §4.3。
+ * 判据：《github-skill 多宿主适配技术方案 v1.0》§8「L2 清单 parity」L2-1..L2-6，
+ *       字段清单见 §4.4①②③④⑤，版本三元组见 §4.3，生成物边界见 §3。
  * 失败行：L2 <清单路径> <键路径> expected=<x> actual=<y> → <修法>
  * 末行：  L2 FAILED <n> issue(s)，退出码 1。
  * 全绿：  L2 OK，退出码 0。
  *
- * 用法：node tools/check-parity.mts [--tag vX.Y.Z]
- *       --tag 用于 release 场景（L2-2）；PR / push 场景不传，tag 断言自动跳过。
+ * 用法：node tools/check-parity.mts [--tag vX.Y.Z] [--require-generated]
+ *       --tag                release 场景（L2-2）；PR / push 场景不传，tag 断言自动跳过。
+ *       --require-generated  L2-6 严格模式（CI 用；等价于 GHSKILL_REQUIRE_GENERATED=1）。
  *
- * 只读：只读文件、不写任何文件、不联网、不装依赖（纯 node 内置能力）。
- * L2-6（生成物哈希）不在本工具的范围内：它依赖 prepack，属于后续卡。
+ * L2-6 的两种模式（**本地 skip 不等于通过**）：
+ *   本地（不带开关）：生成物 packages/dsh-skill-github/skills 不存在时打「skipped / 未断言」并保持
+ *        exit 0——开发者还没 pack 过就没有东西可比对，这不是通过，只是没断言。
+ *   严格（--require-generated）：生成物不存在即 L2-6 失败（exit 1）。CI 的 l2 job 先跑 prepack 再带
+ *        这个开关，因此「生成物没做出来」在唯一自动化路径上无法悄悄溜过去。
+ *
+ * 只读：只读文件、只执行 git 的只读子命令（ls-files）、不写任何文件、不联网、不装依赖
+ *      （纯 node 内置能力）。L2-6 也不跑 prepack：生成物不由本工具生成，只在它已经存在时比对哈希。
  */
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync, readdirSync, readlinkSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+/** L2-6 严格模式开关：CI 用 --require-generated（或 GHSKILL_REQUIRE_GENERATED=1），本地默认关。 */
+const REQUIRE_GENERATED = process.argv.slice(2).includes('--require-generated')
+  || process.env.GHSKILL_REQUIRE_GENERATED === '1'
 
 const FILE_ROOT_PLUGIN = 'plugin.json'
 const FILE_CLAUDE_PLUGIN = '.claude-plugin/plugin.json'
@@ -400,6 +413,154 @@ function checkSourcePaths(): void {
   })
 }
 
+// ---------------------------------------------------------------------------
+// L2-6 生成物边界（§8）：包内 skills/ 是 prepack 从仓库根 skills/ 拷来的生成物
+//   半条一：永不在 git 索引里（git ls-files 为空）
+//   半条二：生成物存在时，其目录树哈希必须等于源 skills/ 的目录树哈希
+// 生成物不存在时明确打「跳过 / 未生成」：不当成功、也不当失败（还没 pack 过就没有东西可比）。
+// 只读：读文件 + 跑 git 的只读子命令；不跑 prepack、不写文件、不联网。
+// ---------------------------------------------------------------------------
+
+const SOURCE_SKILLS = 'skills'
+const GENERATED_SKILLS = 'packages/dsh-skill-github/skills'
+
+interface TreeDigest {
+  digest: string
+  /** 相对路径（POSIX 分隔符）-> 单文件摘要；用来在失败行里指出差在哪几个文件。 */
+  files: Map<string, string>
+}
+
+function collectTreeFiles(absDir: string, relPrefix: string, files: Map<string, string>): void {
+  for (const dirent of readdirSync(absDir, { withFileTypes: true, encoding: 'utf8' })) {
+    const rel = relPrefix === '' ? dirent.name : relPrefix + '/' + dirent.name
+    const abs = path.join(absDir, dirent.name)
+    if (dirent.isDirectory()) {
+      collectTreeFiles(abs, rel, files)
+      continue
+    }
+    // 符号链接按「链接目标字符串」入哈希：既不跟随（可能指到仓外），也不静默漏掉。
+    files.set(
+      rel,
+      dirent.isSymbolicLink() ? 'symlink:' + readlinkSync(abs) : createHash('sha256').update(readFileSync(abs)).digest('hex'),
+    )
+  }
+}
+
+function digestTree(absDir: string): TreeDigest {
+  const files = new Map<string, string>()
+  collectTreeFiles(absDir, '', files)
+  const hash = createHash('sha256')
+  for (const rel of [...files.keys()].sort()) {
+    const fileDigest = files.get(rel)
+    if (fileDigest === undefined) continue
+    hash.update(rel).update('\0').update(fileDigest).update('\n')
+  }
+  return { digest: 'sha256:' + hash.digest('hex'), files }
+}
+
+/** 列出两棵树的第一批差异（生成物缺 / 内容不同 / 多出），最多 3 条，后面只给总数。 */
+function describeTreeDiff(source: TreeDigest, generated: TreeDigest): string {
+  const diffs: string[] = []
+  for (const rel of [...source.files.keys()].sort()) {
+    const generatedDigest = generated.files.get(rel)
+    if (generatedDigest === undefined) diffs.push(rel + '（生成物缺）')
+    else if (generatedDigest !== source.files.get(rel)) diffs.push(rel + '（内容不同）')
+  }
+  for (const rel of [...generated.files.keys()].sort()) {
+    if (!source.files.has(rel)) diffs.push(rel + '（生成物多出）')
+  }
+  const head = diffs.slice(0, 3).join('、')
+  return diffs.length > 3 ? head + ' 等 ' + diffs.length + ' 处' : head
+}
+
+function checkGeneratedSkills(): void {
+  // 半条一：生成物永不在 git 索引里。
+  let tracked: string[] | null = null
+  try {
+    tracked = execFileSync('git', ['ls-files', '--', GENERATED_SKILLS], { cwd: REPO_ROOT, encoding: 'utf8' })
+      .split('\n')
+      .filter(line => line !== '')
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    pushIssue(
+      GENERATED_SKILLS,
+      'L2-6.git-index',
+      'git ls-files 可执行且输出为空',
+      '<git 执行失败: ' + detail + '>',
+      '生成物边界要靠 git 索引判定：确认在仓库工作树里运行（CI 与本地都要有 git）',
+    )
+  }
+  if (tracked !== null && tracked.length > 0) {
+    pushIssue(
+      GENERATED_SKILLS,
+      'L2-6.git-index',
+      '0 个文件在 git 索引',
+      tracked.length + ' 个文件被跟踪（前 3 个：' + tracked.slice(0, 3).join(', ') + '）',
+      '生成物不进 git：git rm -r --cached ' + GENERATED_SKILLS + '，并确认 .gitignore 覆盖该目录',
+    )
+  }
+
+  // 半条二：生成物存在时，目录树哈希必须等于源目录。
+  const sourceAbs = path.join(REPO_ROOT, SOURCE_SKILLS)
+  const generatedAbs = path.join(REPO_ROOT, GENERATED_SKILLS)
+  if (!existsSync(generatedAbs)) {
+    if (REQUIRE_GENERATED) {
+      pushIssue(
+        GENERATED_SKILLS,
+        'L2-6.generated',
+        '生成物存在（严格模式 --require-generated）',
+        '<missing>',
+        '严格模式要求生成物真做出来：先 node packages/dsh-skill-github/scripts/prepack.mjs 再跑本工具',
+      )
+      return
+    }
+    process.stdout.write(
+      'L2-6 ' +
+        GENERATED_SKILLS +
+        ': skipped（生成物未生成，本条**未断言**，skip 不等于通过；先跑一次 prepack 才有树可比对：' +
+        'node packages/dsh-skill-github/scripts/prepack.mjs；CI 用 --require-generated，缺生成物即失败）\n',
+    )
+    return
+  }
+  if (!existsSync(sourceAbs)) {
+    pushIssue(
+      GENERATED_SKILLS,
+      'L2-6.tree-hash',
+      '源目录 ' + SOURCE_SKILLS + '/ 存在',
+      '<missing>',
+      '技能正文只有一份真源：恢复 skills/ 目录，生成物不许反过来当源',
+    )
+    return
+  }
+  const source = digestTree(sourceAbs)
+  const generated = digestTree(generatedAbs)
+  if (source.digest === generated.digest) {
+    process.stdout.write(
+      'L2-6 ' +
+        GENERATED_SKILLS +
+        ' 目录树哈希 == ' +
+        SOURCE_SKILLS +
+        '/ = ' +
+        source.digest +
+        '（' +
+        source.files.size +
+        ' 个文件）\n',
+    )
+    return
+  }
+  pushIssue(
+    GENERATED_SKILLS,
+    'L2-6.tree-hash',
+    source.digest,
+    generated.digest,
+    '生成物与源 ' +
+      SOURCE_SKILLS +
+      '/ 不一致（差在：' +
+      describeTreeDiff(source, generated) +
+      '）：重跑 prepack 而不是手改生成物 —— node packages/dsh-skill-github/scripts/prepack.mjs',
+  )
+}
+
 function report(): void {
   if (issues.length === 0) {
     process.stdout.write('L2 OK\n')
@@ -431,6 +592,7 @@ function main(): void {
   checkNames()
   checkKeyWhitelists()
   checkSourcePaths()
+  checkGeneratedSkills()
   report()
 }
 

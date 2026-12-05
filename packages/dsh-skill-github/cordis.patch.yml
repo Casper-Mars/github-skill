@@ -1,0 +1,12 @@
+# github-skill bundle patch（技术方案 §4.4⑤ 方案 C6）
+#
+# package.json 的 `dsh.bundle.patch` 指向本文件：dsh 装包后按序应用这一层，
+# 把包内的 skill provider（rank 250）插进 profile。缺了它，包能装上但不激活任何技能层。
+#
+#   id     ：运行时标识（fiber 名 / 卸载时日志的前缀来源）
+#   name   ：解析到包名（package.json 的 `name`），不带子路径
+#   inject ：依赖的宿主服务；skills = 技能注册表（由 @deepseek-ai/dsh-skill 提供）
+- insert:
+    - id: github-skill
+      name: '@casper-mars/dsh-skill-github'
+      inject: ['skills']

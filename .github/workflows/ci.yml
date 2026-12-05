@@ -1,8 +1,12 @@
 name: ci
 
 # 判据：《github-skill 多宿主适配技术方案 v1.0》§8「CI 三道断言的判定标准」。
-# 本 workflow 覆盖 L1（内容规约）与 L2（清单 parity）两道；L3（脚本测试）属后续卡。
+# 本 workflow 覆盖 L1（内容规约）与 L2（清单 parity，含 L2-6 生成物边界）两道；L3（脚本测试）属后续卡。
 # 两道都是阻断级：任一红，PR 不可合、tag 不可打。摘要只贴前 5 条命中。
+#
+# L2-6（包内 skills/ 与源 skills/ 目录树哈希一致）在 CI 上必须能真失败，所以 l2 job 先装依赖、
+# 跑 prepack 把生成物做出来，再带 --require-generated 跑 parity（缺生成物即失败，不是 skip）。
+# l1 job 保持轻量：只跑内容规约，不装依赖。
 on:
   push:
   pull_request:
@@ -51,15 +55,25 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '24.22.3'
-      - name: L2 manifest parity（等价于 pnpm run parity）
+      - name: Pin pnpm（与 root package.json 的 packageManager 一致，防止换版本重写 lockfile）
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+      - name: 安装依赖（只装 root devDependencies：typescript / @types/node）
+        shell: bash
+        run: pnpm install --frozen-lockfile
+      - name: 造出 L2-6 要比对的生成物（lib/ + 包内 skills/）
+        shell: bash
+        run: node packages/dsh-skill-github/scripts/prepack.mjs
+      - name: L2 manifest parity（严格模式：生成物缺失即失败，不是 skip）
         shell: bash
         run: |
           status=0
-          node tools/check-parity.mts > parity.stdout 2> parity.stderr || status=$?
+          node tools/check-parity.mts --require-generated > parity.stdout 2> parity.stderr || status=$?
           cat parity.stderr >&2 || true
           cat parity.stdout
           {
-            echo '### L2 manifest parity'
+            echo '### L2 manifest parity（含 L2-6 生成物边界，--require-generated）'
             echo ''
             if [ "$status" -eq 0 ]; then
               echo '通过：L2 OK'
