@@ -8,7 +8,7 @@
 
 | 路径 | 作用 |
 |---|---|
-| `run.mts` | **机制**：环境隔离、stub 驱动、场景断言、5 项自检、shellcheck 驱动、报告 |
+| `run.mts` | **机制**：环境隔离（含 runner 自己的 git 调用）、stub 驱动、场景断言、6 项自检、shellcheck 驱动、报告 |
 | `scenarios.mts` | **数据**：§5.1 契约常量（逐脚本退出码矩阵、码表）、39 个场景、`SHELLCHECK_PIN` 单一真源 |
 | `stub/gh` | 假 `gh`：按 `GS_STUB_DIR` 回放响应、记录 argv；不联网、不碰系统路径 |
 | `fixtures/` | 静态响应（`--include` 全文：状态行 + 响应头 + body） |
@@ -17,7 +17,7 @@
 ## 怎么跑
 
 ```bash
-pnpm run test:scripts                      # 全量：5 项自检 + L3-1 + 39 个场景；全绿末行 L3 OK 39 scenarios
+pnpm run test:scripts                      # 全量：6 项自检 + L3-1 + 39 个场景；全绿末行 L3 OK 39 scenarios
 node tests/scripts/run.mts --list          # 列场景：<id> <script> exit=<n>，并按脚本列出「契约码 vs 场景码」
 node tests/scripts/run.mts --only=rate     # 只跑 id 含 rate 的场景（自检与 L3-1 照常跑，没有跳过开关）
 node tests/scripts/run.mts --dump=x.jsonl  # 落每场景 {id, exit, stdout}，用于改脚本前后行为等价比对
@@ -33,7 +33,8 @@ node tests/scripts/run.mts --print-shellcheck-pin  # 打印 shellcheck pin（CI 
 | `selfcheck-matrix` | 场景表 = §5.1 逐脚本退出码矩阵；场景条数 = `EXPECTED_SCENARIO_COUNT`；id 不重复；不出现契约表外的脚本/码 | 把 `review-threads.sh` 的 `gs_fail 20` 改成 21、或删掉一个场景，仍全绿 |
 | `selfcheck-classifier` | L3-6 只读分类器的 17 条正例/反例（`-X POST`、`-f` 字段、graphql mutation/subscription、`auth token`、缺文档体…） | 把 `classifyInvocation` 改成恒真，仍全绿 |
 | `selfcheck-shellcheck-pin` | 本地 shellcheck 版本 == `SHELLCHECK_PIN.version` | 换个 shellcheck 版本后判据漂移 |
-| `selfcheck-env-isolation` | 父进程注入 `GIT_DIR` / `GIT_WORK_TREE` / `HOME` 后，「非 git 目录」场景结果不变 | `GIT_DIR=<别的仓库>` 时该场景从 4 变 20（假红） |
+| `selfcheck-env-isolation` | 父进程注入 `GIT_DIR` / `GIT_WORK_TREE` / `HOME` 后，「非 git 目录」**场景子进程**的结果不变 | `GIT_DIR=<别的仓库>` 时该场景从 4 变 20（假红） |
+| `selfcheck-git-env-isolation` | 把 `process.env` 真的污染成 `GIT_DIR` / `GIT_WORK_TREE` 指向临时根之外，再走一遍「git 仓库 cwd」场景：要求场景仍成功、且临时根之外不出现任何新文件 —— 守的是 **runner 自己**的 `git init` / `git remote add`（它们也必须用清理后的 env，不能继承父进程） | runner 的 git 调用不传 env 时，会把 fixture 建到 `GIT_DIR` 指定的外部路径（等于往别人的 .git 里写仓库），同时该场景从 0 变 4 |
 | `stub-guard` | PATH 上的 `gh` 必须解析到 `tests/scripts/stub/gh` | 编译出的替身没压住真实 gh → 打真网络 |
 
 ## L3-1 静态检查：三处范围，库不是「不分析」
@@ -53,8 +54,8 @@ node tests/scripts/run.mts --print-shellcheck-pin  # 打印 shellcheck pin（CI 
 格式：<SC 码> <符号> <原因>
 ```
 
-- 只有登记的「码 + 符号」组合不判红；库里出现任何**新增**静态问题（别的码，或同码的新符号）一律红；
-- 登记项一旦不再命中（库被修好了），`selfcheck-allowlist` 会红，逼着把清单删干净，防止豁免永久腐烂；
+- 只有登记的「码 + 符号 + **行号**」精确命中才不判红；库里出现任何**新增**静态问题（别的码、同码的新符号，或**同一符号在别的位置**）一律红 —— 免的是「这个位置的这个符号」，不是把这些符号名变成永久免检词；
+- 登记项一旦不再精确命中（库被修好了、或行号变了），`selfcheck-allowlist` 会红，逼着更新/删干净，防止豁免腐烂；
 - 现有 7 条里有 2 条是**真债**（`GS_ERR_FILE`、`from_git` 是死变量）与 2 条引用写法（SC2209）：修它们属
   `skills/github/scripts/` 的所有权范围，测试侧只登记、不改脚本。
 
@@ -76,7 +77,7 @@ node tests/scripts/run.mts --print-shellcheck-pin  # 打印 shellcheck pin（CI 
 - 响应文件名：`gh-version`、`auth-status`、`api-rest`、`api-graphql`（第 n 次调用可用 `api-graphql.<n>` 覆盖，用于分页场景）；
   可选侧车 `<base>.err` / `<base>.code`。
 - 「gh 缺失」场景不改系统文件：runner 按 `PATH` 逐目录建符号链接农场、剔除 `gh` 后当 PATH 用。
-- 环境隔离：runner 会清掉 `GIT_*` / `GHSKILL_*` / `GH_*` / `XDG_*` 等宿主变量，并把 `HOME` 指到本次运行的临时目录。
+- 环境隔离（两处都要）：① **场景子进程**——runner 会清掉 `GIT_*` / `GHSKILL_*` / `GH_*` / `XDG_*` 等宿主变量，并把 `HOME` 指到本次运行的临时目录；② **runner 自己的外部命令**——构造 fixture 的 `git init` / `git remote add` 也显式传同一份清理后的 env（保留 PATH），不继承父进程，否则父进程的 `GIT_DIR` 会把仓库建到临时目录之外。两条分别由 `selfcheck-env-isolation` 与 `selfcheck-git-env-isolation` 守着。
 
 ## L3-6 只读判定口径
 
@@ -94,6 +95,7 @@ node tests/scripts/run.mts --print-shellcheck-pin  # 打印 shellcheck pin（CI 
 - **CI 的网络依赖仅限装 shellcheck**（按 pin 的 URL 下载并校验 sha256）；被测脚本矩阵本身零网络。
 - 场景矩阵的响应全部来自 `fixtures/`，不含任何真实 token / 真实凭据；stub 里的账号名、编号、head sha 都是假的。
 - `_lib.sh` 的 7 条豁免是既有债（见 `.shellcheck-allowlist`），不是「已认可的正确写法」。
+- **只读分类器不拦 `gh api graphql -F query=@file` / `query=-`**：文档体经 `@文件` 或 stdin 传入时分类器看不到内容，按「非 mutation 字面量」判 ALLOW。触发条件：脚本改用 `-F query=@some.graphql`（`-F` 会读文件/stdin）而不是内联 `-f query='...'`。不拦的理由：四条脚本现在都用内联 `-f query=`，而收紧成「没有内联文档体就判写」会把合法的只读查询判成写操作（过度拦截），代价大于当前收益；真要用 `@file` 时先扩分类器并补正例/反例。
 
 ## 危险面
 
