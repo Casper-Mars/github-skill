@@ -48,6 +48,7 @@ CI 默认只跑 `--host dsh`；即使手动选 `all` 也不会把 job 打成红�
 ```
 PASS[dsh-toolchain]               dsh / pnpm / node 的实测版本，dsh 必须等于 pin
 PASS[dsh-pack]                    pnpm pack 出 tgz（prepack 顺带跑 tsc + 拷 skills/）
+PASS[dsh-profile-init]            profile smoke 先建出来（仅 base 组合包，尚未装包）
 PASS[dsh-user-root-visible]       阳性对照：用户级技能根**确实被读到**（source=user-agents）
 PASS[dsh-add]                     dsh plugin --profile smoke add → exit 0，profile 清单两处登记
 PASS[dsh-dump]                    dsh --profile smoke --dump-config 出现 # == @casper-mars/dsh-skill-github
