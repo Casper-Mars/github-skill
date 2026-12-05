@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "skill": "github",
+  "package": "@casper-mars/dsh-skill-github",
+  "note": "四宿主装载冒烟的版本 pin 与所需环境的单一真源：run.sh 与 .github/workflows/smoke.yml 都从这里读，别在别处复制版本号。结论取值只有 通过 / 未执行 / 失败。",
+  "hosts": {
+    "dsh": {
+      "cli": "dsh",
+      "pin": "0.2.2-rc.5",
+      "minVersion": "0.2.0",
+      "implemented": true,
+      "installDoc": "docs/install/dsh.md",
+      "environment": {
+        "verifiedWith": [
+          "node 24.22.3",
+          "pnpm 11.7.0（corepack 提供，与 root package.json 的 packageManager 一致）"
+        ],
+        "isolated": [
+          "DSH_HOME=<SMOKE_ROOT>/dsh/home",
+          "XDG_DATA_HOME=<SMOKE_ROOT>/dsh/xdg-data（profile 内 pnpm 的 store 落这里，避开 /root 或 /home 下的默认 store）",
+          "DSH_AGENTS_HOME=<SMOKE_ROOT>/dsh/agents（DSH 的 ~/.agents 用户级技能根的等价替换）"
+        ],
+        "neverTouched": [
+          "真实 ~/.dsh",
+          "真实 ~/.agents/skills",
+          "任何系统路径"
+        ]
+      },
+      "steps": [
+        "pnpm install --frozen-lockfile --store-dir <SMOKE_ROOT>/pnpm-store",
+        "pnpm --filter @casper-mars/dsh-skill-github pack --pack-destination <SMOKE_ROOT>/artifacts（prepack 做 tsc + 拷 skills/）",
+        "dsh plugin --profile smoke add <tgz>",
+        "dsh --profile smoke --dump-config",
+        "dsh --profile smoke --patch tests/smoke/dsh/probe.patch.yml（探针读 dsh 自己的 ctx.skills）",
+        "dsh plugin --profile smoke remove @casper-mars/dsh-skill-github"
+      ]
+    },
+    "claude": {
+      "cli": "claude",
+      "pin": "2.1.292",
+      "minVersion": "2.1.292",
+      "implemented": false,
+      "installDoc": "docs/install/claude-code.md",
+      "notExecuted": {
+        "missing": "claude CLI（pin 2.1.292；本机没有，且本卡不允许为冒烟安装第三方 CLI 到系统或全局）",
+        "notDone": "claude plugin install github-skill --marketplace Casper-Mars/github-skill；装完后技能是否出现在会话技能列表、description 能否被命中"
+      }
+    },
+    "codex": {
+      "cli": "codex",
+      "pin": "0.95.0",
+      "minVersion": "0.95.0",
+      "implemented": false,
+      "installDoc": "docs/install/codex.md",
+      "notExecuted": {
+        "missing": "codex CLI（pin 0.95.0；本机没有，且本卡不允许为冒烟安装第三方 CLI 到系统或全局）",
+        "notDone": "ln -sfn <repo>/skills/github ~/.agents/skills/github 之后，Codex 是否真的跟随这个软链并从里面加载 github——这一条只能由 codex CLI 自己回答，没 CLI 不猜"
+      }
+    },
+    "openclaw": {
+      "cli": "openclaw",
+      "pin": null,
+      "minVersion": null,
+      "implemented": false,
+      "installDoc": "docs/install/openclaw.md",
+      "notExecuted": {
+        "missing": "openclaw CLI（公开下限未核实，没有可 pin 的版本；本机没有）",
+        "notDone": "openclaw plugins install git:github.com/Casper-Mars/github-skill；装完后 bundle 里的 skills/github 是否进技能列表"
+      }
+    }
+  }
+}
