@@ -1,2 +1,7 @@
 packages:
   - "packages/*"
+
+# pnpm 11 在跑任何 script 前会先做依赖状态校验（verify-deps-before-run，默认 install），
+# 本仓库目前没有 dependencies 与 lockfile，校验会先触发一次 pnpm install；
+# 这里显式关掉，让 pnpm run lint / parity 直接跑脚本（CI 直接调用 node tools/*.mts，不经过 pnpm）。
+verifyDepsBeforeRun: false
