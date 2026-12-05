@@ -1,4 +1,8 @@
 {
   "name": "github-skill",
-  "private": true
+  "private": true,
+  "scripts": {
+    "lint": "node tools/lint-skill.mts",
+    "parity": "node tools/check-parity.mts"
+  }
 }

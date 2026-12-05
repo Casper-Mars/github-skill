@@ -1,0 +1,74 @@
+name: ci
+
+# 判据：《github-skill 多宿主适配技术方案 v1.0》§8「CI 三道断言的判定标准」。
+# 本 workflow 覆盖 L1（内容规约）与 L2（清单 parity）两道；L3（脚本测试）属后续卡。
+# 两道都是阻断级：任一红，PR 不可合、tag 不可打。摘要只贴前 5 条命中。
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  l1-content-lint:
+    name: L1 content lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin node（该版本原生执行 .mts，不需要 build 步骤与额外 loader）
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: L1 content lint（等价于 pnpm run lint）
+        shell: bash
+        run: |
+          status=0
+          node tools/lint-skill.mts > lint.stdout 2> lint.stderr || status=$?
+          cat lint.stderr >&2 || true
+          cat lint.stdout
+          {
+            echo '### L1 content lint'
+            echo ''
+            if [ "$status" -eq 0 ]; then
+              echo '通过：L1 OK'
+            else
+              echo '失败，前 5 条命中：'
+              echo ''
+              echo '```'
+              head -n 5 lint.stdout
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+  l2-manifest-parity:
+    name: L2 manifest parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin node（该版本原生执行 .mts，不需要 build 步骤与额外 loader）
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: L2 manifest parity（等价于 pnpm run parity）
+        shell: bash
+        run: |
+          status=0
+          node tools/check-parity.mts > parity.stdout 2> parity.stderr || status=$?
+          cat parity.stderr >&2 || true
+          cat parity.stdout
+          {
+            echo '### L2 manifest parity'
+            echo ''
+            if [ "$status" -eq 0 ]; then
+              echo '通过：L2 OK'
+            else
+              echo '失败，前 5 条命中：'
+              echo ''
+              echo '```'
+              head -n 5 parity.stdout
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
