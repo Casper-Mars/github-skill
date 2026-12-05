@@ -1,0 +1,13 @@
+{
+  "plugins": [
+    {
+      "name": "github-skill",
+      "source": {
+        "path": "./"
+      },
+      "interface": {
+        "displayName": "GitHub Skill"
+      }
+    }
+  ]
+}
