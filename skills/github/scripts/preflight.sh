@@ -60,11 +60,11 @@ case "$host_name" in
 esac
 host_source=gh-config
 if [ -n "${GH_HOST:-}" ]; then
-  host_source=env
+  host_source='env'
   host_name=$GH_HOST
 fi
 
-scopes_line=$(printf '%s' "$auth_text" | grep -m1 'Token scopes:' 2>/dev/null) || scopes_line=""
+scopes_line=$(grep -m1 'Token scopes:' <<<"$auth_text" 2>/dev/null) || scopes_line=""
 scopes_known=false
 scopes_csv=""
 case "$scopes_line" in
