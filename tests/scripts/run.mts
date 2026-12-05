@@ -26,6 +26,8 @@
  *   node tests/scripts/run.mts --list    只列场景（id / 脚本 / 期望退出码），给覆盖度自检用
  *   node tests/scripts/run.mts --only=30 只跑 id 里含 "30" 的场景（本地排障用；L3-1 静态检查照常跑，
  *                                        不存在「跳过某一项」的开关）
+ *   node tests/scripts/run.mts --dump=x.jsonl  额外把每场景的 {id, exit, stdout} 落成 JSONL
+ *                                        （改脚本前后做行为等价比对用：两份 dump 必须逐字节相同）
  *
  * 全绿末行：L3 OK <n> scenarios
  * 失败末行：L3 FAILED <n> scenario(s)
@@ -952,6 +954,8 @@ function main(): void {
   }
   const onlyArg = args.find((arg) => arg.startsWith('--only='))
   const only = onlyArg === undefined ? null : onlyArg.slice('--only='.length)
+  const dumpArg = args.find((arg) => arg.startsWith('--dump='))
+  const dumpPath = dumpArg === undefined ? null : dumpArg.slice('--dump='.length)
 
   const selected = only === null ? scenarios : scenarios.filter((scenario) => scenario.id.includes(only))
   if (selected.length === 0) {
@@ -1001,6 +1005,7 @@ function main(): void {
   }
 
   const failedScenarios = new Set<string>()
+  const dumpLines: string[] = []
   for (const scenario of selected) {
     const { run, argv } = runScript(scenario, ctx)
     const scenarioFailures = assertScenario(scenario, run, argv)
@@ -1008,7 +1013,9 @@ function main(): void {
       failures.push(line)
       failedScenarios.add(scenario.id)
     }
+    dumpLines.push(JSON.stringify({ id: scenario.id, exit: run.status, stdout: run.stdout }))
   }
+  if (dumpPath !== null) writeFileSync(dumpPath, dumpLines.join('\n') + '\n')
 
   rmSync(root, { recursive: true, force: true })
 
