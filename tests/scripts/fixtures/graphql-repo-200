@@ -1,0 +1,6 @@
+HTTP/2.0 200 OK
+X-RateLimit-Remaining: 4999
+X-RateLimit-Reset: 1767225600
+Content-Type: application/json
+
+{"data":{"repository":{"nameWithOwner":"acme/demo","defaultBranchRef":{"name":"main"},"visibility":"PUBLIC","isFork":false,"labels":{"totalCount":2,"nodes":[{"name":"bug","description":"Something is broken"},{"name":"good first issue","description":null}]},"pullRequests":{"totalCount":3},"issues":{"totalCount":5}}}}

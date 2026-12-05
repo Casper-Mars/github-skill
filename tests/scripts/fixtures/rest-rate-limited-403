@@ -1,0 +1,6 @@
+HTTP/2.0 403 Forbidden
+X-RateLimit-Remaining: 0
+X-RateLimit-Reset: 1767225600
+Content-Type: application/json
+
+{"message":"API rate limit exceeded for user ID 12345.","documentation_url":"https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting"}

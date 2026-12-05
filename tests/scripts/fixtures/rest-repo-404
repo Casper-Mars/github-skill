@@ -1,0 +1,4 @@
+HTTP/2.0 404 Not Found
+Content-Type: application/json
+
+{"message":"Not Found","documentation_url":"https://docs.github.com/rest/repos/repos#get-a-repository"}

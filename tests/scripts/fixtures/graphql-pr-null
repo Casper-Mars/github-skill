@@ -1,0 +1,6 @@
+HTTP/2.0 200 OK
+X-RateLimit-Remaining: 4999
+X-RateLimit-Reset: 1767225600
+Content-Type: application/json
+
+{"data":{"repository":{"nameWithOwner":"acme/demo","pullRequest":null}},"errors":[{"type":"NOT_FOUND","message":"Could not resolve to a PullRequest with the number of 42."}]}

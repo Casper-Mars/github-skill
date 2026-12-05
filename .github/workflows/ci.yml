@@ -1,8 +1,8 @@
 name: ci
 
 # 判据：《github-skill 多宿主适配技术方案 v1.0》§8「CI 三道断言的判定标准」。
-# 本 workflow 覆盖 L1（内容规约）与 L2（清单 parity，含 L2-6 生成物边界）两道；L3（脚本测试）属后续卡。
-# 两道都是阻断级：任一红，PR 不可合、tag 不可打。摘要只贴前 5 条命中。
+# 本 workflow 覆盖 L1（内容规约）/ L2（清单 parity，含 L2-6 生成物边界）/ L3（脚本测试）三道。
+# 三道都是阻断级：任一红，PR 不可合、tag 不可打。摘要只贴前 5 条命中。
 #
 # L2-6（包内 skills/ 与源 skills/ 目录树哈希一致）在 CI 上必须能真失败，所以 l2 job 先装依赖、
 # 跑 prepack 把生成物做出来，再带 --require-generated 跑 parity（缺生成物即失败，不是 skip）。
@@ -82,6 +82,77 @@ jobs:
               echo ''
               echo '```'
               head -n 5 parity.stdout
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+  l3-script-tests:
+    name: L3 script tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin node（该版本原生执行 .mts，不需要 build 步骤与额外 loader）
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      # 本 job 只跑 node 内置能力（矩阵无 node_modules 依赖），不需要 pnpm：不 pin pnpm、也不 pnpm install。
+      - name: 读取 shellcheck pin（单一真源：tests/scripts/scenarios.mts 的 SHELLCHECK_PIN）
+        shell: bash
+        run: |
+          node tests/scripts/run.mts --print-shellcheck-pin | tee "$RUNNER_TEMP/shellcheck-pin.env"
+          cat "$RUNNER_TEMP/shellcheck-pin.env" >> "$GITHUB_ENV"
+      # L3-1 判据是 shellcheck --severity=warning 全绿，规则集随版本变（SC2337 是 0.12 新增），
+      # 所以版本与校验值都从 pin 读，不用 runner 自带、不 apt 装 latest。
+      - name: 安装并校验 shellcheck（版本/架构/sha256 均取自 pin；缺工具或校验不过即失败，不 skip）
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64 | amd64)
+              arch=x86_64
+              sha="$SHELLCHECK_SHA256_x86_64"
+              ;;
+            aarch64 | arm64)
+              arch=aarch64
+              sha="$SHELLCHECK_SHA256_aarch64"
+              ;;
+            *)
+              echo "不支持的架构：$(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          url="https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.${arch}.tar.gz"
+          curl -sSL --retry 3 -o "$RUNNER_TEMP/shellcheck.tar.gz" "$url"
+          echo "${sha}  $RUNNER_TEMP/shellcheck.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/shellcheck/bin"
+          tar -xzf "$RUNNER_TEMP/shellcheck.tar.gz" -C "$RUNNER_TEMP/shellcheck"
+          install -m 0755 "$RUNNER_TEMP/shellcheck/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" "$RUNNER_TEMP/shellcheck/bin/shellcheck"
+          echo "$RUNNER_TEMP/shellcheck/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/shellcheck/bin/shellcheck" --version
+          # 版本漂移即红：跑矩阵用的必须就是 pin 的那个版本（run.mts 里也有同样的自检）
+          "$RUNNER_TEMP/shellcheck/bin/shellcheck" --version | grep -q "version: ${SHELLCHECK_VERSION}"
+      - name: L3 脚本测试（5 项自检 + shellcheck + stub gh 场景矩阵；不访问真实 GitHub）
+        shell: bash
+        run: |
+          status=0
+          node tests/scripts/run.mts > l3.stdout 2> l3.stderr || status=$?
+          cat l3.stderr >&2 || true
+          cat l3.stdout
+          {
+            echo '### L3 script tests'
+            echo ''
+            if [ "$status" -eq 0 ]; then
+              echo '通过：L3 OK'
+              echo ''
+              echo '```'
+              grep -E '^L3 (shellcheck|场景矩阵|OK)' l3.stdout || true
+              echo '```'
+            else
+              echo '失败，前 5 条命中：'
+              echo ''
+              echo '```'
+              grep -E '^L3 ' l3.stdout | head -n 5
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
