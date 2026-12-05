@@ -2,14 +2,21 @@
 /**
  * L2 清单 parity 校验（tools/check-parity.mts）
  *
- * 判据：《github-skill 多宿主适配技术方案 v1.0》§8「L2 清单 parity」L2-1..L2-5，
- *       字段清单见 §4.4①②③④⑤，版本三元组见 §4.3。
+ * 判据：《github-skill 多宿主适配技术方案 v1.0》§8「L2 清单 parity」L2-1..L2-6，
+ *       字段清单见 §4.4①②③④⑤，版本三元组见 §4.3，生成物边界见 §3。
  * 失败行：L2 <清单路径> <键路径> expected=<x> actual=<y> → <修法>
  * 末行：  L2 FAILED <n> issue(s)，退出码 1。
  * 全绿：  L2 OK，退出码 0。
  *
- * 用法：node tools/check-parity.mts [--tag vX.Y.Z]
- *       --tag 用于 release 场景（L2-2）；PR / push 场景不传，tag 断言自动跳过。
+ * 用法：node tools/check-parity.mts [--tag vX.Y.Z] [--require-generated]
+ *       --tag                release 场景（L2-2）；PR / push 场景不传，tag 断言自动跳过。
+ *       --require-generated  L2-6 严格模式（CI 用；等价于 GHSKILL_REQUIRE_GENERATED=1）。
+ *
+ * L2-6 的两种模式（**本地 skip 不等于通过**）：
+ *   本地（不带开关）：生成物 packages/dsh-skill-github/skills 不存在时打「skipped / 未断言」并保持
+ *        exit 0——开发者还没 pack 过就没有东西可比对，这不是通过，只是没断言。
+ *   严格（--require-generated）：生成物不存在即 L2-6 失败（exit 1）。CI 的 l2 job 先跑 prepack 再带
+ *        这个开关，因此「生成物没做出来」在唯一自动化路径上无法悄悄溜过去。
  *
  * 只读：只读文件、只执行 git 的只读子命令（ls-files）、不写任何文件、不联网、不装依赖
  *      （纯 node 内置能力）。L2-6 也不跑 prepack：生成物不由本工具生成，只在它已经存在时比对哈希。
@@ -21,6 +28,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+/** L2-6 严格模式开关：CI 用 --require-generated（或 GHSKILL_REQUIRE_GENERATED=1），本地默认关。 */
+const REQUIRE_GENERATED = process.argv.slice(2).includes('--require-generated')
+  || process.env.GHSKILL_REQUIRE_GENERATED === '1'
 
 const FILE_ROOT_PLUGIN = 'plugin.json'
 const FILE_CLAUDE_PLUGIN = '.claude-plugin/plugin.json'
@@ -493,11 +504,21 @@ function checkGeneratedSkills(): void {
   const sourceAbs = path.join(REPO_ROOT, SOURCE_SKILLS)
   const generatedAbs = path.join(REPO_ROOT, GENERATED_SKILLS)
   if (!existsSync(generatedAbs)) {
+    if (REQUIRE_GENERATED) {
+      pushIssue(
+        GENERATED_SKILLS,
+        'L2-6.generated',
+        '生成物存在（严格模式 --require-generated）',
+        '<missing>',
+        '严格模式要求生成物真做出来：先 node packages/dsh-skill-github/scripts/prepack.mjs 再跑本工具',
+      )
+      return
+    }
     process.stdout.write(
       'L2-6 ' +
         GENERATED_SKILLS +
-        ': skipped（生成物未生成，本半边未断言；先跑一次 prepack 才有树可比对：' +
-        'node packages/dsh-skill-github/scripts/prepack.mjs）\n',
+        ': skipped（生成物未生成，本条**未断言**，skip 不等于通过；先跑一次 prepack 才有树可比对：' +
+        'node packages/dsh-skill-github/scripts/prepack.mjs；CI 用 --require-generated，缺生成物即失败）\n',
     )
     return
   }

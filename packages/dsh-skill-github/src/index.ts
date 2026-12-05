@@ -44,6 +44,13 @@ const SKILLS_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 /** 每个技能目录的入口文件名。 */
 const SKILL_FILE = 'SKILL.md'
 
+/**
+ * 宿主 `SkillRegistry` 对候选名的文法（`dsh-skill/src/index.ts` 的 `SKILL_NAME`）。
+ * 这里必须同款校验：候选名不合法时宿主会在 `validateCandidate` 里抛出，把整个 profile 的
+ * 技能表一起带挂（不是只丢这一个技能），所以非法名要在本 provider 里就被跳过。
+ */
+const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+
 // ---------------------------------------------------------------------------
 // 宿主接缝的最小结构类型（只声明本包用到的那一片，不引入宿主实现）
 // ---------------------------------------------------------------------------
@@ -140,14 +147,15 @@ export function apply(ctx: SkillsHostContext): void {
 }
 
 /**
- * 造一个只读 provider：`list()` 扫包内 `skills/`，`get()` 读该技能的 SKILL.md。
+ * 造一个只读 provider：`list()` 扫技能根，`get()` 读该技能的 SKILL.md。
  * @param signal - 注册期生命周期信号；注册被回收后查找即中止。
+ * @param skillsRoot - 技能根，默认包内 `skills/`；传别的目录只为自测（verify-provider 用它造夹具）。
  * @returns 满足宿主 `SkillProvider` 契约的 provider。
  */
-export function createProvider(signal: AbortSignal): SkillProvider {
+export function createProvider(signal: AbortSignal, skillsRoot: string = SKILLS_ROOT): SkillProvider {
   return {
     name: PROVIDER_NAME,
-    list: options => listSkills(signal, options),
+    list: options => listSkills(signal, options, skillsRoot),
     get: (candidate, options) => loadSkill(signal, candidate, options),
   }
 }
@@ -159,10 +167,11 @@ export function createProvider(signal: AbortSignal): SkillProvider {
 async function listSkills(
   lifecycle: AbortSignal,
   options: LookupOptions,
+  skillsRoot: string,
 ): Promise<readonly SkillCandidate[]> {
   throwIfAborted(lifecycle, options.signal)
   const candidates: SkillCandidate[] = []
-  for (const directory of readSkillDirectories()) {
+  for (const directory of readSkillDirectories(skillsRoot)) {
     throwIfAborted(lifecycle, options.signal)
     const parsed = readParsedSkill(directory)
     if (parsed === undefined) continue
@@ -211,13 +220,14 @@ async function loadSkill(
 }
 
 /**
- * 列出包内 `skills/` 下的技能目录（绝对路径）。
- * @returns 技能目录绝对路径；`skills/` 不存在（包残缺 / 未 prepack）时返回空表而不是抛错。
+ * 列出技能根下的技能目录（绝对路径）。
+ * @param skillsRoot - 技能根。
+ * @returns 技能目录绝对路径；根不存在（包残缺 / 未 prepack）时返回空表而不是抛错。
  */
-function readSkillDirectories(): string[] {
+function readSkillDirectories(skillsRoot: string): string[] {
   let dirents
   try {
-    dirents = readdirSync(SKILLS_ROOT, { withFileTypes: true, encoding: 'utf8' })
+    dirents = readdirSync(skillsRoot, { withFileTypes: true, encoding: 'utf8' })
   } catch (error) {
     if (isAbsent(error)) return []
     throw error
@@ -225,7 +235,7 @@ function readSkillDirectories(): string[] {
   const directories: string[] = []
   for (const dirent of dirents) {
     if (!dirent.isDirectory()) continue
-    directories.push(path.join(SKILLS_ROOT, dirent.name))
+    directories.push(path.join(skillsRoot, dirent.name))
   }
   return directories
 }
@@ -245,7 +255,8 @@ function readParsedSkill(directory: string): ParsedSkill | undefined {
  * 解析 SKILL.md 的 frontmatter。
  *
  * 只认 `name` 与 `description` 两个键（技术方案 §4.1 的兼容子集，L1 已经把住这两项）；
- * 缺失任一键即视为「宿主会判为不可用」，本 provider 直接跳过而不是塞空串。
+ * 缺失任一键、或 `name` 不合宿主文法（见 {@link SKILL_NAME}）即视为「宿主会判为不可用」，
+ * 本 provider 直接跳过而不是塞空串——跳过是单技能降级，让宿主抛错则是整张技能表一起挂。
  * @param content - SKILL.md 全文。
  * @returns 名字、描述与去掉 frontmatter 的正文；无合法 frontmatter 时返回 undefined。
  */
@@ -268,7 +279,7 @@ function parseSkill(content: string): ParsedSkill | undefined {
   }
   const skillName = scalars.get('name')
   const description = scalars.get('description')
-  if (skillName === undefined || skillName === '') return undefined
+  if (skillName === undefined || !SKILL_NAME.test(skillName)) return undefined
   if (description === undefined || description === '') return undefined
   return { name: skillName, description, body: lines.slice(close + 1).join('\n') }
 }

@@ -10,7 +10,8 @@
  * 用法：先跑一次 prepack（产出 lib/），再 `node packages/dsh-skill-github/scripts/verify-provider.mjs`。
  * 只读：不写文件、不联网、不跑 prepack。
  */
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -81,6 +82,33 @@ check('candidate.path 指向包内 skills/', candidate.path.startsWith(path.join
 
 const definition = await provider.get(candidate, {})
 check('get() 返回正文', definition !== undefined && definition.content.length > 0, definition === undefined ? 'undefined' : definition.content.length + ' 字符')
+
+// 坏 name 用例：宿主 SkillRegistry 的候选校验遇到非法名字会抛错，把整张技能表一起带挂；
+// 所以本 provider 必须自己按宿主同款文法过滤，跳过坏的那一个、留住合法的。
+const fixtureRoot = mkdtempSync(path.join(tmpdir(), 'dsh-skill-fixture-'))
+try {
+  const fixtureSkills = [
+    { dir: 'good-one', frontmatter: 'name: good-one' },
+    { dir: 'bad-dash', frontmatter: 'name: Bad--Name' },
+    { dir: 'bad-upper', frontmatter: 'name: GitHub' },
+  ]
+  for (const skill of fixtureSkills) {
+    mkdirSync(path.join(fixtureRoot, skill.dir))
+    writeFileSync(
+      path.join(fixtureRoot, skill.dir, 'SKILL.md'),
+      '---\n' + skill.frontmatter + '\ndescription: fixture skill\n---\n\nbody\n',
+    )
+  }
+  const fixtureProvider = plugin.createProvider(new AbortController().signal, fixtureRoot)
+  const fixtureNames = (await fixtureProvider.list({})).map(candidate => candidate.name)
+  check(
+    '坏 name 被跳过（Bad--Name / GitHub 不进候选，good-one 仍是候选）',
+    fixtureNames.length === 1 && fixtureNames[0] === 'good-one',
+    JSON.stringify(fixtureNames),
+  )
+} finally {
+  rmSync(fixtureRoot, { recursive: true, force: true })
+}
 
 if (failures.length > 0) {
   process.stderr.write('verify-provider FAILED ' + failures.length + ' issue(s): ' + failures.join('; ') + '\n')

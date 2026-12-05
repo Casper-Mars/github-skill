@@ -20,7 +20,7 @@
     "dsh": ">=0.2.0 <0.3.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-skill": ">=0.2.0 <0.3.0",
+    "@deepseek-ai/dsh-skill": ">=0.2.2-0 <0.3.0",
     "@deepseek-ai/cordis": "~4.1.0"
   },
   "scripts": {
