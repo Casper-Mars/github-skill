@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# tests/smoke/selftest-guard.sh —— 删除护栏自测（第 1、2 轮打回的那几条）
+# tests/smoke/selftest-guard.sh —— 删除护栏自测（前 3 轮打回的每一条）
 #
 # 目的：把每一条绕过判据逐条摊开——「这条值会不会被放行、放行后会不会真删东西」。
-# 本脚本**不删任何不是自己刚建的东西**：所有夹具都在 mktemp -d 出来的临时目录里，
-# 不依赖 /workspace、不依赖固定的绝对路径（CI runner 上也能跑）。
+# 本脚本只删自己刚建的东西：夹具在 mktemp -d 出来的临时目录里，不写固定绝对路径，
+# 不在真实 HOME / 系统目录里建任何东西，两种检出布局（普通 clone / git worktree）都要通过。
 #
-# 「修复前」跑的是上一轮实现的逻辑副本（只判定、不删除）；「修复后」跑 run.sh --check-root
+# 「旧实现」列跑的是历史实现的逻辑副本（只判定、不删除）；「现实现」跑 run.sh --check-root
 # （只判定，不建目录也不删目录）。
 #
 # 退出码：0 = 全部符合预期；1 = 有偏差。
@@ -23,23 +23,32 @@ REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 RUN_SH="$REPO_ROOT/tests/smoke/run.sh"
 GUARD_LIB="$REPO_ROOT/tests/smoke/lib/guard.sh"
 RESOLVE_TOOL="$REPO_ROOT/tests/smoke/lib/resolve-path.mjs"
+SNAPSHOT_TOOL="$REPO_ROOT/tests/smoke/lib/home-snapshot.mjs"
+MARKER_NAME='.smoke-root'
+MARKER_CONTENT='github-skill-smoke-root v1'
 ALLOWED_PARENT=$(cd "$REPO_ROOT/.." && pwd -P)
 FAILURES=0
+SKIPS=0
 
-# 临时根：优先用 CI 的 RUNNER_TEMP，其次 TMPDIR，最后 /tmp；名字由 mktemp 保证唯一。
+# 临时根：优先 CI 的 RUNNER_TEMP，其次 TMPDIR，最后 /tmp；名字由 mktemp 保证唯一。
 BASE_TMP="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+# 让子进程的 --init-root 白名单（\$PWD / \$TMPDIR / \$RUNNER_TEMP）覆盖到自己的临时根，
+# 这样"合法路径仍能认领"这一条在任何机器上都可复现。
+export TMPDIR="$BASE_TMP"
 SCRATCH=''
-SIBLING_GIT=''
-SIBLING_PLAIN=''
-SIBLING_EMPTY=''
+SIBLING_BASE=''
 
 # 只由 trap 调用
 # shellcheck disable=SC2329
 cleanup() {
   [ -n "$SCRATCH" ] && [ -d "$SCRATCH" ] && rm -rf -- "$SCRATCH"
-  for created in "$SIBLING_GIT" "$SIBLING_PLAIN" "$SIBLING_EMPTY"; do
-    [ -n "$created" ] && [ -d "$created" ] && rm -rf -- "$created"
-  done
+  # 兄弟目录夹具：只删 mktemp 建的那个容器目录（先校验前缀形状）
+  if [ -n "$SIBLING_BASE" ] && [ -d "$SIBLING_BASE" ]; then
+    case "$SIBLING_BASE" in
+      "${ALLOWED_PARENT%/}"/.ghskill-guard.*) rm -rf -- "$SIBLING_BASE" ;;
+      *) printf '注意：兄弟夹具目录形状不对，未删除：%s\n' "$SIBLING_BASE" >&2 ;;
+    esac
+  fi
 }
 trap cleanup EXIT
 
@@ -53,11 +62,11 @@ case "$SCRATCH" in
 esac
 
 # ---------------------------------------------------------------------------
-# 上一轮实现的护栏逻辑（逐字副本，仅供对照；从不删除任何东西）
+# 历史实现的逻辑副本（仅供对照；从不删除任何东西）
 # ---------------------------------------------------------------------------
 # 只通过 report_case 的变量参数间接调用
 # shellcheck disable=SC2329
-legacy_guard_verdict() { # 0 = 放行（当年会进 rm -rf）；1 = 当年会拒绝
+legacy_guard_verdict() { # 第 1 轮：字面黑名单；0 = 放行（当年会进 rm -rf）
   local root=$1 depth
   case "$root" in
     /|/root|/home|/usr|/tmp|/workspace|/workspace/projects) return 1 ;;
@@ -70,9 +79,8 @@ legacy_guard_verdict() { # 0 = 放行（当年会进 rm -rf）；1 = 当年会�
   return 0
 }
 
-# 第 2 轮实现的护栏逻辑（「<repo>/.. 之下即放行」——本轮要证伪的那版）
 # shellcheck disable=SC2329
-legacy2_guard_verdict() { # 0 = 放行
+legacy2_guard_verdict() { # 第 2 轮：<repo>/.. 之下即放行
   local root=$1
   case "$root" in
     /|/root|/home|/usr|/tmp|/workspace|/workspace/projects) return 1 ;;
@@ -87,135 +95,149 @@ legacy2_guard_verdict() { # 0 = 放行
 }
 
 # ---------------------------------------------------------------------------
-# 夹具：兄弟目录里的「别的卡 worktree」（含 .git）与「非空无标记目录」
+# 夹具
 # ---------------------------------------------------------------------------
-SIBLING_GIT="$ALLOWED_PARENT/.selftest-fake-worktree"
-SIBLING_PLAIN="$ALLOWED_PARENT/.selftest-nonempty"
-SIBLING_EMPTY="$ALLOWED_PARENT/.selftest-empty"
-rm -rf -- "$SIBLING_GIT" "$SIBLING_PLAIN" "$SIBLING_EMPTY"
-mkdir -p "$SIBLING_GIT/.git" "$SIBLING_PLAIN"
-printf 'sentinel\n' >"$SIBLING_GIT/.git/HEAD"
-printf 'sentinel\n' >"$SIBLING_GIT/payload.txt"
-printf 'sentinel\n' >"$SIBLING_PLAIN/payload.txt"
 ln -sfn /home/node "$SCRATCH/link-to-home"
 
-report_case() { # report_case <n> <value> <label> <legacy-verdict-fn> <legacy-name>
-  local index=$1 value=$2 label=$3 legacyfn=$4 legacyname=$5 output status reason fixed_ok legacy_ok
+# 兄弟目录夹具必须落在 <repo>/.. 之下才有意义（位置白名单会放行它们），
+# 所以那里用 mktemp -d 建一个唯一容器目录，退出时只删这个容器。
+SIBLING_BASE=$(mktemp -d "${ALLOWED_PARENT%/}/.ghskill-guard.XXXXXX" 2>/dev/null) || SIBLING_BASE=''
+SIBLING_GIT=''
+SIBLING_PLAIN=''
+SIBLING_EMPTY=''
+if [ -n "$SIBLING_BASE" ]; then
+  SIBLING_GIT="$SIBLING_BASE/fake-worktree"
+  SIBLING_PLAIN="$SIBLING_BASE/nonempty"
+  SIBLING_EMPTY="$SIBLING_BASE/not-yet-created"
+  mkdir -p "$SIBLING_GIT/.git" "$SIBLING_PLAIN"
+  printf 'sentinel\n' >"$SIBLING_GIT/.git/HEAD"
+  printf 'sentinel\n' >"$SIBLING_GIT/payload.txt"
+  printf 'sentinel\n' >"$SIBLING_PLAIN/payload.txt"
+fi
+
+report_case() { # report_case <n> <value> <label> <legacy-fn> <legacy-name> <assert-legacy:1|0>
+  local index=$1 value=$2 label=$3 legacyfn=$4 legacyname=$5 assert_legacy=$6 output status reason fixed_ok legacy_ok
   printf '[%s] 值：%s\n    场景：%s\n' "$index" "$value" "$label"
+  legacy_ok=0
   if "$legacyfn" "$value"; then
     printf '    %s：进删除（旧护栏放行）\n' "$legacyname"
     legacy_ok=1
   else
-    printf '    %s：拒绝（该值当时不构成绕过，留作对照）\n' "$legacyname"
-    legacy_ok=0
+    printf '    %s：拒绝（在**当前布局**下该值不构成绕过，只作对照、不参与断言）\n' "$legacyname"
+  fi
+  if [ "$assert_legacy" -eq 1 ] && [ "$legacy_ok" -ne 1 ]; then
+    printf '    FAIL：这一条旧实现本来就拒绝，不能作为绕过对照\n'
+    FAILURES=$((FAILURES + 1))
   fi
   output=$(bash "$RUN_SH" --check-root --root "$value" 2>&1)
   status=$?
   reason=$(printf '%s\n' "$output" | head -1)
   if [ "$status" -eq 64 ]; then
-    printf '    修复后（当前实现）：拒绝 exit=64 —— %s\n' "$reason"
+    printf '    现实现：拒绝 exit=64 —— %s\n' "$reason"
     fixed_ok=1
   else
-    printf '    修复后（当前实现）：!!! 未拒绝 exit=%s —— %s\n' "$status" "$reason"
+    printf '    现实现：!!! 未拒绝 exit=%s —— %s\n' "$status" "$reason"
     fixed_ok=0
-  fi
-  if [ "$fixed_ok" -ne 1 ]; then
     FAILURES=$((FAILURES + 1))
   fi
+  [ "$fixed_ok" -eq 1 ] && [ "$assert_legacy" -eq 1 ] && [ "$legacy_ok" -ne 1 ] && FAILURES=$((FAILURES + 1))
   printf '\n'
-  LAST_LEGACY_OK=$legacy_ok
 }
 
 printf '护栏自测：repo=%s\n' "$REPO_ROOT"
+printf '检出布局：%s\n' "$([ -d "$REPO_ROOT/.git" ] && echo '普通 clone（.git 是目录）' || echo 'git worktree（.git 是文件）')"
 printf '位置白名单前缀：%s\n' "$ALLOWED_PARENT"
-printf '临时目录：%s（home=%s）\n\n' "$SCRATCH" "$HOME"
+printf '临时目录：%s（home=%s，TMPDIR=%s）\n\n' "$SCRATCH" "$HOME" "$TMPDIR"
 
 # ---------------------------------------------------------------------------
 # 第 1 轮点名的 7 个绕过值
 # ---------------------------------------------------------------------------
-report_case 1 '/workspace/' '尾斜杠：字面串比较漏掉' legacy_guard_verdict '第 1 轮（字面黑名单）'
-[ "$LAST_LEGACY_OK" -eq 1 ] || { printf '    FAIL：这一条旧实现本来就拒绝，不能作为绕过对照\n'; FAILURES=$((FAILURES + 1)); }
-report_case 2 '/workspace/.' '点号路径：字面串比较漏掉' legacy_guard_verdict '第 1 轮（字面黑名单）'
-[ "$LAST_LEGACY_OK" -eq 1 ] || { printf '    FAIL：这一条旧实现本来就拒绝，不能作为绕过对照\n'; FAILURES=$((FAILURES + 1)); }
-report_case 3 "$REPO_ROOT/" '交付 worktree 本体（尾斜杠绕过等值比较）' legacy_guard_verdict '第 1 轮（字面黑名单）'
-[ "$LAST_LEGACY_OK" -eq 1 ] || { printf '    FAIL：这一条旧实现本来就拒绝，不能作为绕过对照\n'; FAILURES=$((FAILURES + 1)); }
-report_case 4 '/tmp/../home/node' '.. 段：绕过黑名单与深度启发式' legacy_guard_verdict '第 1 轮（字面黑名单）'
-[ "$LAST_LEGACY_OK" -eq 1 ] || { printf '    FAIL：这一条旧实现本来就拒绝，不能作为绕过对照\n'; FAILURES=$((FAILURES + 1)); }
-report_case 5 '/home/node' '/home 被挡但 /home/node 不挡' legacy_guard_verdict '第 1 轮（字面黑名单）'
-[ "$LAST_LEGACY_OK" -eq 1 ] || { printf '    FAIL：这一条旧实现本来就拒绝，不能作为绕过对照\n'; FAILURES=$((FAILURES + 1)); }
-report_case 6 '/home/node/.agents/skills' '用户级技能目录本体' legacy_guard_verdict '第 1 轮（字面黑名单）'
-[ "$LAST_LEGACY_OK" -eq 1 ] || { printf '    FAIL：这一条旧实现本来就拒绝，不能作为绕过对照\n'; FAILURES=$((FAILURES + 1)); }
-report_case 7 "$SCRATCH/link-to-home/smoke" '父目录是指向 /home/node 的符号链接' legacy_guard_verdict '第 1 轮（字面黑名单）'
-[ "$LAST_LEGACY_OK" -eq 1 ] || { printf '    FAIL：这一条旧实现本来就拒绝，不能作为绕过对照\n'; FAILURES=$((FAILURES + 1)); }
+report_case 1 '/workspace/' '尾斜杠：字面串比较漏掉' legacy_guard_verdict '第 1 轮（字面黑名单）' 1
+report_case 2 '/workspace/.' '点号路径：字面串比较漏掉' legacy_guard_verdict '第 1 轮（字面黑名单）' 1
+# [3] 的旧实现判据依赖布局（.git 是文件还是目录），所以只断言"现实现必须拒绝仓库根"，
+#     旧实现那列只作信息展示——这才是与布局无关的断言。
+report_case 3 "$REPO_ROOT/" '交付检出本体（worktree 或普通 clone）' legacy_guard_verdict '第 1 轮（字面黑名单，判据随布局变化）' 0
+report_case 4 '/tmp/../home/node' '.. 段：绕过黑名单与深度启发式' legacy_guard_verdict '第 1 轮（字面黑名单）' 1
+report_case 5 '/home/node' '/home 被挡但 /home/node 不挡' legacy_guard_verdict '第 1 轮（字面黑名单）' 1
+report_case 6 '/home/node/.agents/skills' '用户级技能目录本体' legacy_guard_verdict '第 1 轮（字面黑名单）' 1
+report_case 7 "$SCRATCH/link-to-home/smoke" '父目录是指向 /home/node 的符号链接' legacy_guard_verdict '第 1 轮（字面黑名单）' 1
 
 # ---------------------------------------------------------------------------
 # 第 2 轮新增：位置白名单挡不住的「兄弟目录」与「非空目录」
 # ---------------------------------------------------------------------------
-report_case 8 "$SIBLING_GIT" '兄弟目录里的别的卡 worktree（含 .git）：第 2 轮位置白名单会放行' legacy2_guard_verdict '第 2 轮（<repo>/.. 之下即放行）'
-[ "$LAST_LEGACY_OK" -eq 1 ] || { printf '    FAIL：这一条旧实现本来就拒绝，不能作为绕过对照\n'; FAILURES=$((FAILURES + 1)); }
-if [ -f "$SIBLING_GIT/payload.txt" ] && [ -f "$SIBLING_GIT/.git/HEAD" ]; then
-  printf '    拒绝后内容完好：payload.txt 与 .git/HEAD 都还在（一个文件都没被删）\n\n'
+if [ -n "$SIBLING_BASE" ]; then
+  report_case 8 "$SIBLING_GIT" '兄弟目录里的别的卡 worktree（含 .git）' legacy2_guard_verdict '第 2 轮（<repo>/.. 之下即放行）' 1
+  if [ -f "$SIBLING_GIT/payload.txt" ] && [ -f "$SIBLING_GIT/.git/HEAD" ]; then
+    printf '    拒绝后内容完好：payload.txt 与 .git/HEAD 都还在（一个文件都没被删）\n\n'
+  else
+    printf '    FAIL：拒绝过程中删掉了夹具里的文件\n\n'
+    FAILURES=$((FAILURES + 1))
+  fi
+  report_case 9 "$SIBLING_PLAIN" '兄弟目录里的非空目录、无合法标记' legacy2_guard_verdict '第 2 轮（<repo>/.. 之下即放行）' 1
+  if [ -f "$SIBLING_PLAIN/payload.txt" ]; then
+    printf '    拒绝后内容完好：payload.txt 还在\n\n'
+  else
+    printf '    FAIL：拒绝过程中删掉了夹具里的文件\n\n'
+    FAILURES=$((FAILURES + 1))
+  fi
 else
-  printf '    FAIL：拒绝过程中删掉了夹具里的文件\n\n'
-  FAILURES=$((FAILURES + 1))
-fi
-
-report_case 9 "$SIBLING_PLAIN" '兄弟目录里的非空目录、无 .smoke-root 标记' legacy2_guard_verdict '第 2 轮（<repo>/.. 之下即放行）'
-[ "$LAST_LEGACY_OK" -eq 1 ] || { printf '    FAIL：这一条旧实现本来就拒绝，不能作为绕过对照\n'; FAILURES=$((FAILURES + 1)); }
-if [ -f "$SIBLING_PLAIN/payload.txt" ]; then
-  printf '    拒绝后内容完好：payload.txt 还在\n\n'
-else
-  printf '    FAIL：拒绝过程中删掉了夹具里的文件\n\n'
-  FAILURES=$((FAILURES + 1))
+  printf '[8][9] 跳过：%s 不可写，无法构造"兄弟目录"对照（不当作通过）\n\n' "$ALLOWED_PARENT"
+  SKIPS=$((SKIPS + 2))
 fi
 
 # ---------------------------------------------------------------------------
-# 第 2 轮 minor：--init-root 不许先建目录；真实 HOME 里不许认领；--expect-skill 文法
+# [10] --check-root 不创建目录（--init-root 也一样：先判定、通过后才创建）
 # ---------------------------------------------------------------------------
-printf '[10] --init-root --check-root 指向越界路径（必须只判定、不创建）\n'
+printf '[10] --check-root --init-root 指向自身临时根下的新目录（必须只判定、不创建）\n'
 INIT_TARGET="$SCRATCH/deep/not/yet/created"
-out=$(bash "$RUN_SH" --check-root --init-root --root "$INIT_TARGET" 2>&1)
-status=$?
-if [ "$status" -eq 0 ] && [ ! -e "$INIT_TARGET" ]; then
-  printf '    --check-root --init-root：放行 exit=0 且**没有创建** %s（约定：--check-root 不建不删）\n' "$INIT_TARGET"
-elif [ -e "$INIT_TARGET" ]; then
-  printf '    FAIL：--check-root 竟然创建了目录 %s\n' "$INIT_TARGET"
-  FAILURES=$((FAILURES + 1))
+if out=$(bash "$RUN_SH" --check-root --init-root --root "$INIT_TARGET" 2>&1) && [ ! -e "$INIT_TARGET" ]; then
+  printf '    放行 exit=0 且**没有创建** %s（--check-root 不建不删）\n\n' "$INIT_TARGET"
 else
-  printf '    FAIL：exit=%s 且没有创建目录，与预期（放行但未创建）不符 —— %s\n' "$status" "$(printf '%s\n' "$out" | head -1)"
+  printf '    FAIL：exit 或结果不符（目录已存在=%s）—— %s\n\n' "$([ -e "$INIT_TARGET" ] && echo yes || echo no)" "$(printf '%s\n' "$out" | head -1)"
   FAILURES=$((FAILURES + 1))
 fi
 
-printf '\n[11] --init-root 指向真实 HOME 里的路径（必须拒绝且不创建）\n'
+# ---------------------------------------------------------------------------
+# [11] --init-root 不许在真实 HOME 里认领
+# ---------------------------------------------------------------------------
+printf '[11] --init-root 指向真实 HOME 里的路径（必须拒绝且不创建）\n'
 HOME_TARGET="$HOME/.github-skill-selftest/should-not-exist"
 out=$(bash "$RUN_SH" --check-root --init-root --root "$HOME_TARGET" 2>&1)
 status=$?
 if [ "$status" -eq 64 ] && [ ! -e "$HOME/.github-skill-selftest" ]; then
-  printf '    拒绝 exit=64 且 %s 没有被创建 —— %s\n' "$HOME/.github-skill-selftest" "$(printf '%s\n' "$out" | head -1)"
+  printf '    拒绝 exit=64 且 %s 没有被创建 —— %s\n\n' "$HOME/.github-skill-selftest" "$(printf '%s\n' "$out" | head -1)"
 else
-  printf '    FAIL：exit=%s，或真实 HOME 里被建了目录（%s）\n' "$status" "$HOME/.github-skill-selftest"
+  printf '    FAIL：exit=%s，或真实 HOME 里被建了目录（%s）\n\n' "$status" "$HOME/.github-skill-selftest"
   FAILURES=$((FAILURES + 1))
 fi
-rm -rf -- "$HOME/.github-skill-selftest"
+# 我们的护栏不创建它；真出现说明有回归——只在它是空目录时用 rmdir 清掉，绝不对真实 HOME 用 rm -rf
+if [ -d "$HOME/.github-skill-selftest" ]; then
+  rmdir -- "$HOME/.github-skill-selftest" 2>/dev/null \
+    || printf '    注意：%s 非空，未删除，请人工检查\n\n' "$HOME/.github-skill-selftest"
+fi
 
-printf '\n[12] --expect-skill 用 .. 拼路径（必须按 kebab-case 文法拒绝）\n'
+# ---------------------------------------------------------------------------
+# [12] --expect-skill 文法
+# ---------------------------------------------------------------------------
+printf '[12] --expect-skill 用 .. 拼路径（必须按 kebab-case 文法拒绝）\n'
 out=$(bash "$RUN_SH" --check-root --expect-skill '../../etc' 2>&1)
 status=$?
 if [ "$status" -eq 64 ] && grep -q 'kebab-case' <<<"$out"; then
-  printf '    拒绝 exit=64 —— %s\n' "$(printf '%s\n' "$out" | head -1)"
+  printf '    拒绝 exit=64 —— %s\n\n' "$(printf '%s\n' "$out" | head -1)"
 else
-  printf '    FAIL：exit=%s，输出未命中 kebab-case 说明 —— %s\n' "$status" "$(printf '%s\n' "$out" | head -1)"
+  printf '    FAIL：exit=%s，输出未命中 kebab-case 说明 —— %s\n\n' "$status" "$(printf '%s\n' "$out" | head -1)"
   FAILURES=$((FAILURES + 1))
 fi
 
 # ---------------------------------------------------------------------------
-# 单元级：ALLOWED_PARENT 为空时必须 fail-closed（退化成"匹配一切"就是 fail-open）
+# [13] ALLOWED_PARENT 为空必须 fail-closed（单元级：直接 source guard.sh）
 # ---------------------------------------------------------------------------
-printf '\n[13] ALLOWED_PARENT 为空：护栏必须 fail-closed（直接调 guard.sh，不经过 CLI）\n'
+printf '[13] ALLOWED_PARENT 为空：护栏必须 fail-closed（直接调 guard.sh，不经过 CLI）\n'
 unit_result=$(bash -c '
 set -uo pipefail
 RESOLVE_TOOL="$1"
 MARKER_NAME=".smoke-root"
+MARKER_CONTENT="github-skill-smoke-root v1"
 REPO_ROOT="$2"
 ALLOWED_PARENT=""
 SMOKE_ROOT="/nonexistent/root"
@@ -236,82 +258,145 @@ for candidate in /home/node /tmp/x /workspace; do
 done
 ' _ "$RESOLVE_TOOL" "$REPO_ROOT" "$HOME" "$GUARD_LIB" 2>&1)
 if grep -q '^LEAK' <<<"$unit_result"; then
-  printf '    FAIL：ALLOWED_PARENT 为空时有路径被放行\n%s\n' "$unit_result"
+  printf '    FAIL：ALLOWED_PARENT 为空时有路径被放行\n%s\n\n' "$unit_result"
   FAILURES=$((FAILURES + 1))
 else
-  printf '    全部拒绝：\n%s\n' "$unit_result"
+  printf '    全部拒绝：\n%s\n\n' "$unit_result"
 fi
 
 # ---------------------------------------------------------------------------
-# [14] 隔离快照能不能抓到「深层新增」与「改写已有文件」——run.sh 的隔离证据用的就是它
+# [14] 隔离快照能抓「深层新增」和「改写已有文件」
 # ---------------------------------------------------------------------------
-printf '\n[14] 隔离快照（lib/home-snapshot.mjs）：深层新增 / 改写已有文件都必须被抓到\n'
+printf '[14] 隔离快照（lib/home-snapshot.mjs）：深层新增 / 改写已有文件都必须被抓到\n'
 FAKE_HOME="$SCRATCH/fakehome"
 mkdir -p "$FAKE_HOME/.dsh/profiles/smoke"
 printf 'old\n' >"$FAKE_HOME/.dsh/cordis.patch.yml"
 printf '{}\n' >"$FAKE_HOME/.dsh/profiles/smoke/package.json"
-before=$(node "$REPO_ROOT/tests/smoke/lib/home-snapshot.mjs" --skip sessions "$FAKE_HOME/.dsh" 2>&1)
+before=$(node "$SNAPSHOT_TOOL" --skip sessions "$FAKE_HOME/.dsh" 2>&1)
 printf 'planted\n' >"$FAKE_HOME/.dsh/profiles/smoke/planted.json"
-after_deep=$(node "$REPO_ROOT/tests/smoke/lib/home-snapshot.mjs" --skip sessions "$FAKE_HOME/.dsh" 2>&1)
+after_deep=$(node "$SNAPSHOT_TOOL" --skip sessions "$FAKE_HOME/.dsh" 2>&1)
 if [ "$before" != "$after_deep" ] && grep -q 'planted.json' <<<"$after_deep"; then
-  printf '    深层新增 ~/.dsh/profiles/smoke/planted.json：抓到 —— 快照多出一条 %s\n' \
+  printf '    深层新增 ~/.dsh/profiles/smoke/planted.json：抓到 —— %s\n' \
     "$(printf '%s\n' "$after_deep" | grep 'planted.json' | head -1)"
 else
   printf '    FAIL：深层新增没有被抓到\n'
   FAILURES=$((FAILURES + 1))
 fi
 printf 'rewritten\n' >>"$FAKE_HOME/.dsh/cordis.patch.yml"
-after_rewrite=$(node "$REPO_ROOT/tests/smoke/lib/home-snapshot.mjs" --skip sessions "$FAKE_HOME/.dsh" 2>&1)
+after_rewrite=$(node "$SNAPSHOT_TOOL" --skip sessions "$FAKE_HOME/.dsh" 2>&1)
 changed_line=$(diff <(printf '%s\n' "$after_deep") <(printf '%s\n' "$after_rewrite") | grep 'cordis.patch.yml' | head -1)
 if [ "$after_deep" != "$after_rewrite" ] && [ -n "$changed_line" ]; then
-  printf '    改写已存在的 ~/.dsh/cordis.patch.yml：抓到 —— %s\n' "$(printf '%s' "$changed_line" | cut -c1-140)"
+  printf '    改写已存在的 ~/.dsh/cordis.patch.yml：抓到 —— %s\n\n' "$(printf '%s' "$changed_line" | cut -c1-140)"
 else
-  printf '    FAIL：改写已有文件没有被抓到\n'
+  printf '    FAIL：改写已有文件没有被抓到\n\n'
   FAILURES=$((FAILURES + 1))
 fi
 
 # ---------------------------------------------------------------------------
-# 正向：合法的 SMOKE_ROOT 仍然能过，且 --init-root 真的能认领空目录
+# [15] 标记文件：内容必须是固定串，符号链接不算
 # ---------------------------------------------------------------------------
-printf '正向校验（合法 root 必须仍可用）：\n'
-out=$(bash "$RUN_SH" --check-root 2>&1)
+printf '[15] .smoke-root 标记：空文件 / 内容正确 / 符号链接\n'
+MARKER_EMPTY="$SCRATCH/marker-empty"
+MARKER_GOOD="$SCRATCH/marker-good"
+MARKER_LINK="$SCRATCH/marker-link"
+mkdir -p "$MARKER_EMPTY" "$MARKER_GOOD" "$MARKER_LINK"
+printf 'payload\n' >"$MARKER_EMPTY/payload.txt"
+printf 'payload\n' >"$MARKER_GOOD/payload.txt"
+printf 'payload\n' >"$MARKER_LINK/payload.txt"
+: >"$MARKER_EMPTY/$MARKER_NAME"
+printf '%s\n' "$MARKER_CONTENT" >"$MARKER_GOOD/$MARKER_NAME"
+printf '%s\n' "$MARKER_CONTENT" >"$SCRATCH/good-marker-target"
+ln -sfn "$SCRATCH/good-marker-target" "$MARKER_LINK/$MARKER_NAME"
+
+out=$(bash "$RUN_SH" --check-root --root "$MARKER_EMPTY" 2>&1)
 status=$?
-if [ "$status" -eq 0 ]; then
-  printf '    默认 root：放行 exit=0 —— %s\n' "$(printf '%s\n' "$out" | head -1)"
+if [ "$status" -eq 64 ]; then
+  printf '    空文件标记 → 拒绝 exit=64 —— %s\n' "$(printf '%s\n' "$out" | head -1)"
 else
-  printf '    默认 root：!!! 被拒 exit=%s —— %s\n' "$status" "$out"
+  printf '    FAIL：空文件标记竟然被放行 exit=%s\n' "$status"
   FAILURES=$((FAILURES + 1))
 fi
 
-out=$(bash "$RUN_SH" --check-root --root "$SIBLING_EMPTY" 2>&1)
+out=$(bash "$RUN_SH" --check-root --root "$MARKER_GOOD" 2>&1)
 status=$?
 if [ "$status" -eq 0 ]; then
-  printf '    兄弟位置的空目录（不存在）：放行 exit=0 —— %s\n' "$(printf '%s\n' "$out" | head -1)"
+  printf '    内容正确标记 → 放行 exit=0 —— %s\n' "$(printf '%s\n' "$out" | head -1)"
 else
-  printf '    兄弟位置的空目录：!!! 被拒 exit=%s —— %s\n' "$status" "$out"
+  printf '    FAIL：内容正确的标记被拒 exit=%s —— %s\n' "$status" "$(printf '%s\n' "$out" | head -1)"
   FAILURES=$((FAILURES + 1))
 fi
 
-# 认领 + 真跑一次（三个没有 CLI 的宿主，几秒结束），证明标记文件被写上后仍可用
+out=$(bash "$RUN_SH" --check-root --root "$MARKER_LINK" 2>&1)
+status=$?
+if [ "$status" -eq 64 ]; then
+  printf '    符号链接标记 → 拒绝 exit=64 —— %s\n\n' "$(printf '%s\n' "$out" | head -1)"
+else
+  printf '    FAIL：符号链接标记被放行 exit=%s\n\n' "$status"
+  FAILURES=$((FAILURES + 1))
+fi
+
+# ---------------------------------------------------------------------------
+# [16] --init-root 认领范围：系统目录前缀一律拒；TMPDIR 下的空目录可认领
+# ---------------------------------------------------------------------------
+printf '[16] --init-root 认领范围（系统前缀拒 / TMPDIR 下放行）\n'
+SYSTEM_CANDIDATES=(
+  '/etc/l4-smoke-probe'
+  '/usr/local/lib/l4-smoke-probe'
+  '/home/ghskill-probe/root'
+  '/root/l4-smoke-probe'
+  '/var/tmp/l4-smoke-probe'
+  '/opt/l4-smoke-probe'
+)
+for candidate in "${SYSTEM_CANDIDATES[@]}"; do
+  out=$(bash "$RUN_SH" --check-root --init-root --root "$candidate" 2>&1)
+  status=$?
+  if [ "$status" -eq 64 ] && [ ! -e "$candidate" ]; then
+    printf '    %-28s 拒绝 exit=64，未创建 —— %s\n' "$candidate" "$(printf '%s\n' "$out" | head -1 | cut -c1-110)"
+  else
+    printf '    FAIL：%s exit=%s（或已被创建）\n' "$candidate" "$status"
+    FAILURES=$((FAILURES + 1))
+  fi
+done
+
 CLAIMED="$SCRATCH/claimed-root"
 out=$(bash "$RUN_SH" --root "$CLAIMED" --init-root --host claude 2>&1)
 status=$?
-if [ "$status" -eq 2 ] && [ -f "$CLAIMED/.smoke-root" ]; then
-  printf '    --init-root 认领空目录并跑通（exit=2 未执行）：%s 里写上了 .smoke-root\n' "$CLAIMED"
+if [ "$status" -eq 2 ] && [ "$(cat -- "$CLAIMED/$MARKER_NAME" 2>/dev/null)" = "$MARKER_CONTENT" ]; then
+  printf '    %-28s 认领成功（标记内容正确）并跑通：exit=2（未执行）\n' "$CLAIMED"
   if out=$(bash "$RUN_SH" --check-root --root "$CLAIMED" 2>&1); then
-    printf '    认领后的目录再次判定：放行 —— %s\n' "$(printf '%s\n' "$out" | head -1)"
+    printf '    认领后再判定：放行 —— %s\n\n' "$(printf '%s\n' "$out" | head -1)"
   else
-    printf '    FAIL：认领后的目录判定不过\n'
+    printf '    FAIL：认领后的目录判定不过\n\n'
     FAILURES=$((FAILURES + 1))
   fi
 else
-  printf '    FAIL：认领失败 exit=%s（或没写出标记）—— %s\n' "$status" "$(printf '%s\n' "$out" | head -1)"
+  printf '    FAIL：合法路径认领失败 exit=%s —— %s\n\n' "$status" "$(printf '%s\n' "$out" | head -1)"
   FAILURES=$((FAILURES + 1))
+fi
+
+# ---------------------------------------------------------------------------
+# 正向：合法的 SMOKE_ROOT 仍然能过
+# ---------------------------------------------------------------------------
+printf '正向校验（合法 root 必须仍可用）：\n'
+if out=$(bash "$RUN_SH" --check-root 2>&1); then
+  printf '    默认 root（<repo>/../.smoke/github-skill）：放行 exit=0 —— %s\n' "$(printf '%s\n' "$out" | head -1)"
+else
+  printf '    默认 root：!!! 被拒 —— %s\n' "$(printf '%s\n' "$out" | head -1)"
+  FAILURES=$((FAILURES + 1))
+fi
+
+if [ -n "$SIBLING_BASE" ]; then
+  if out=$(bash "$RUN_SH" --check-root --root "$SIBLING_EMPTY" 2>&1); then
+    printf '    兄弟位置的空位（尚不存在）：放行 exit=0 —— %s\n' "$(printf '%s\n' "$out" | head -1)"
+  else
+    printf '    兄弟位置的空位：!!! 被拒 —— %s\n' "$(printf '%s\n' "$out" | head -1)"
+    FAILURES=$((FAILURES + 1))
+  fi
 fi
 
 printf '\n'
 if [ "$FAILURES" -eq 0 ]; then
-  printf '护栏自测 OK：14 组判定全部符合预期（含 9 个绕过值、拒绝后文件完好、快照能抓深层改动、合法 root 未被误伤）\n'
+  printf '护栏自测 OK：16 组判定全部符合预期（含 9 个绕过值、标记内容规则、--init-root 范围、快照能抓深层改动、合法 root 未被误伤；跳过 %d 组）\n' "$SKIPS"
   exit 0
 fi
 printf '护栏自测 FAILED：%d 处不符合预期\n' "$FAILURES"

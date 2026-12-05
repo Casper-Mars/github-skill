@@ -51,6 +51,8 @@ CATALOG_TOOL="$REPO_ROOT/tests/smoke/dsh/catalog.mjs"
 RESOLVE_TOOL="$REPO_ROOT/tests/smoke/lib/resolve-path.mjs"
 SNAPSHOT_TOOL="$REPO_ROOT/tests/smoke/lib/home-snapshot.mjs"
 MARKER_NAME='.smoke-root'
+# 标记文件的唯一合法内容：光"存在"不算，否则 touch 一个空文件就能接管有内容的目录。
+MARKER_CONTENT='github-skill-smoke-root v1'
 DEFAULT_ROOT="$(dirname "$REPO_ROOT")/.smoke/github-skill"
 HOST_ORDER=(dsh claude codex openclaw)
 # SKILL_NAME 与 dsh 宿主侧同款文法（packages/dsh-skill-github/src/index.ts），
@@ -199,7 +201,7 @@ guard_smoke_root() {
 # 认领：判定在 guard_smoke_root 里已经过了（INIT_ROOT=1 只影响判定），这里才真的建目录 + 写标记。
 # --check-root 走不到这里，所以"只判定不创建"成立。
 bootstrap_root_marker() {
-  if [ -f "$SMOKE_ROOT/$MARKER_NAME" ]; then
+  if guard_marker_ok "$SMOKE_ROOT"; then
     return 0
   fi
   mkdir -p "$SMOKE_ROOT" || fail env "建不出 $SMOKE_ROOT"
@@ -207,9 +209,8 @@ bootstrap_root_marker() {
 }
 
 write_root_marker() {
-  printf '%s\n' \
-    'github-skill L4 smoke root（由 tests/smoke/run.sh 写入；删除这个目录前请确认里面只有冒烟产物）' \
-    >"$SMOKE_ROOT/$MARKER_NAME"
+  # 只写这一行：护栏按"内容完全相等"判定，多余的行会让它变成非法标记。
+  printf '%s\n' "$MARKER_CONTENT" >"$SMOKE_ROOT/$MARKER_NAME"
 }
 
 safe_rm_rf() { # safe_rm_rf <path> <用途>

@@ -58,7 +58,7 @@ PASS[dsh-rank-project-vs-package] 项目级 .agents/skills（rank 200）压过�
 PASS[dsh-remove]                  remove → profile 清单与 dump-config 都不再有该层
 PASS[dsh-remove-source]           包的贡献消失后，同名 github 只剩 user-agents 那一份
 PASS[dsh-skill-gone]              连用户级那份也删掉 → 技能目录里不再有 github（要求 complete=true）
-PASS[dsh-isolation]               真实 $HOME/.dsh、$HOME/.agents 跑前跑后逐字节一致（快照对比）
+PASS[dsh-isolation]               真实 HOME / dsh 根 / agents 根的**递归快照**（路径+纳秒 mtime+size+inode）跑前跑后逐字节一致
 ```
 
 一次真实输出（2026-12-05，节选；`run.sh --host dsh` 共 18 行）：
@@ -70,7 +70,7 @@ PASS[dsh-rank-package-vs-user] 包(250) 胜已证明可见的用户级(500)：gi
 PASS[dsh-rank-project-vs-package] 项目级 .agents/skills(200) 压过包(250)：github ← project-agents（正文 24 字符）
 PASS[dsh-remove-source] 包的贡献消失，github 只剩用户级那份：github ← user-agents（正文 24 字符）
 PASS[dsh-skill-gone] github 不在技能目录里（目录共 0 项：空，观测完整 complete=true）
-PASS[dsh-isolation] 真实 HOME 未被创建/修改（$HOME/.dsh、$HOME/.dsh/profiles、$HOME/.agents、$HOME/.agents/skills 前后一致）；DSH_HOME=… XDG_DATA_HOME=… DSH_AGENTS_HOME=…
+PASS[dsh-isolation] 真实 HOME / dsh 根 / agents 根未被创建或改写（递归快照逐字节一致，共 5299 条，跳过 sessions/cache/logs/runtime/tmp）；DSH_HOME=… XDG_DATA_HOME=… DSH_AGENTS_HOME=…
 结论[dsh] 通过 — tgz=casper-mars-dsh-skill-github-0.1.0.tgz；证据在 <SMOKE_ROOT>
 SMOKE_RESULT dsh=通过
 ```
@@ -122,10 +122,13 @@ dsh 的状态全部落在 `SMOKE_ROOT` 内，三个环境变量的值由脚本�
 2. **三层判据**（`lib/guard.sh`，run.sh 与 selftest 共用同一份）：
    - A 基本形状：绝对路径、不是 `/`、不是 `<repo>/..` 本身、不是仓库根、不是仓库根的祖先、不落在仓库内；
      `ALLOWED_PARENT` 解析不出来时 **fail-closed**（不是"放行一切"）；
-   - B **与位置无关的内容判据**：目录里含 `.git`（别人的 worktree / clone），或非空又没有 `.smoke-root` 标记，
+   - B **与位置无关的内容判据**：目录里含 `.git`（别人的 worktree / clone），或非空又没有**合法** `.smoke-root` 标记，
      一律拒绝。这一条挡的是「兄弟目录里的别的卡 worktree」——位置白名单单独挡不住它，因为本仓所有 worktree 都是兄弟；
-   - C 位置白名单：落在 `<repo>/..` 之下；或用 `.smoke-root` 标记认领（`--init-root` 只认领仓外的空目录/已有标记的目录，
-     且拒绝在真实 `$HOME` / `$DSH_HOME` / `$DSH_AGENTS_HOME` 里认领）。
+     标记必须**内容完全等于** `github-skill-smoke-root v1`（普通文件；符号链接不算）——光存在不算，否则 `touch` 一个空文件就能接管有内容的目录；
+   - C 位置白名单：落在 `<repo>/..` 之下；或用合法标记认领。`--init-root` 的认领范围是显式白名单：
+     只允许 `$PWD` / `$TMPDIR` / `$RUNNER_TEMP` 之下的空目录（或已有合法标记的目录），
+     `/etc` `/usr` `/bin` `/sbin` `/var` `/opt` `/root` `/home` `/proc` `/sys` `/dev` `/boot` `/lib*` 前缀一律拒，
+     真实 `$HOME` / `$DSH_HOME` / `$DSH_AGENTS_HOME` 里也拒。要认领仓库外的目录，先 `cd` 到它的父目录再跑。
 3. **每个删除目标过同一个函数**：`--clean` 的删除、每次运行开头的清空、两个夹具目录，
    以及 `--expect-skill` 拼出来的技能目录，都走 `safe_rm_rf` → `guard_deletable`；
    写入目标（夹具新建）走同一个闸口，越界在写入前就被拒。
@@ -133,16 +136,23 @@ dsh 的状态全部落在 `SMOKE_ROOT` 内，三个环境变量的值由脚本�
 5. `--expect-skill` 按宿主同款 kebab-case 文法校验（`^[a-z0-9]+(-[a-z0-9]+)*$`），`..` 这类值在参数阶段就被拒。
 
 ```bash
-bash tests/smoke/selftest-guard.sh    # 14 组判定：绕过值逐条「旧实现进删除 / 现实现拒绝+原因」，
+bash tests/smoke/selftest-guard.sh    # 16 组判定：绕过值逐条「旧实现进删除 / 现实现拒绝+原因」，
                                       # 拒绝后夹具文件完好性、--check-root 不创建目录、
-                                      # ALLOWED_PARENT 为空的 fail-closed、隔离快照能抓深层改动
+                                      # ALLOWED_PARENT 为空的 fail-closed、隔离快照能抓深层改动、
+                                      # 标记内容/符号链接规则、--init-root 认领范围
 ```
 
-自测不写任何固定绝对路径、也不删别人的东西：夹具都在 `mktemp -d` 出来的临时目录里
-（优先 `$RUNNER_TEMP`，其次 `$TMPDIR`，最后 `/tmp`），退出时只删自己建的那几个。
+自测不写固定绝对路径、也不删别人的东西，普通 clone 与 git worktree 两种布局都要通过：
+
+- 主夹具在 `mktemp -d` 出来的临时目录里（优先 `$RUNNER_TEMP`，其次 `$TMPDIR`，最后 `/tmp`）；
+- 「兄弟目录」对照组（`[8][9]`）必须落在 `<repo>/..` 之下才有意义——那里也只用 `mktemp -d` 建一个唯一容器目录
+  （`.ghskill-guard.XXXXXX`），退出时只删这个容器；`<repo>/..` 不可写时这两组置为"跳过"并在汇总里报出来，不冒充通过；
+- 真实 `$HOME` 里不建也不删任何东西：用例只在"应当被创建"时才会出现 `$HOME/...`，真出现回归则用 `rmdir`（仅空目录）收尾，
+  绝不对真实 HOME 用 `rm -rf`。
 
 `SMOKE_ROOT` 默认 `<repo>/../.smoke/github-skill`（仓库外，`git status` 看不见），可 `--root` 或 `SMOKE_ROOT=` 覆盖；
-仓库外的目录首次使用需要 `--init-root` 认领一次。跑完默认保留（留作证据），加 `--clean` 删除。
+仓库外的目录首次使用需要 `--init-root` 认领一次（只允许 `$PWD` / `$TMPDIR` / `$RUNNER_TEMP` 之下，
+所以要认领某处目录，先 `cd` 到它的父目录再跑）。跑完默认保留（留作证据），加 `--clean` 删除。
 
 ## 版本 pin 与所需环境
 

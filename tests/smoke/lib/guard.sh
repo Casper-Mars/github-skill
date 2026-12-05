@@ -5,7 +5,7 @@
 # LAST_GUARDED_PATH，调用方只许对这个值执行 rm —— 校验与删除是同一个字符串。
 #
 # 写法约定：每个拒绝分支都是 `guard_reject "原因"; return 1`。
-# 少了 return 就等于 fail-open —— 函数里 guard_reject 的返回值不会中断执行（第 2 轮返工踩过）。
+# 少了 return 就等于 fail-open —— 函数里 guard_reject 的返回值不会中断执行（第 2 轮踩过）。
 #
 # 调用方必须先设置这些变量（run.sh / selftest-guard.sh 各自负责）：
 #   RESOLVE_TOOL       resolve-path.mjs 的绝对路径
@@ -13,22 +13,25 @@
 #   ALLOWED_PARENT     位置白名单前缀（通常是 <repo>/..），空值必须 fail-closed
 #   SMOKE_ROOT         候选根（guard_deletable 判断"在它之下"）
 #   ROOT_VALIDATED     1 = SMOKE_ROOT 已过 guard_smoke_root_ok
-#   MARKER_NAME        标记文件名（默认 .smoke-root）
+#   MARKER_NAME        标记文件名（.smoke-root）
+#   MARKER_CONTENT     标记文件的**唯一合法内容**（github-skill-smoke-root v1）
 #   ROOT_EXPLICIT      1 = 用户显式给了 --root / SMOKE_ROOT
 #   INIT_ROOT          1 = 用户要求认领（--init-root）
 #   HOME / PARENT_DSH_HOME / PARENT_AGENTS_HOME   真实目录（认领时不许往里写）
 #
 # 判据分三层，缺一不可：
 #   A 基本形状 + ALLOWED_PARENT 可用（否则 fail-closed）
-#   B **与位置无关的内容判据**：含 .git 的目录、非空又没有 .smoke-root 的目录，一律不许当冒烟根
+#   B **与位置无关的内容判据**：含 .git 的目录、非空又没有**合法**标记文件的目录，一律不许当冒烟根
 #     —— 这一条挡的是"兄弟目录里的别的卡 worktree"，位置白名单单独挡不住它
-#   C 位置白名单：<repo>/.. 之下；或用 .smoke-root 标记认领；--init-root 只认领仓外的空目录
+#   C 位置白名单：<repo>/.. 之下；或用合法标记认领；--init-root 只认领 $PWD/$TMPDIR/$RUNNER_TEMP
+#     之下的空目录，且系统目录前缀直接拒
 
-# 两个全局返回值由调用方（run.sh）消费，本文件不读它们
+# GUARD_REASON / LAST_GUARDED_PATH 是"返回值通道"，由调用方（run.sh）消费，本文件只写不读
 # shellcheck disable=SC2034
 GUARD_REASON=''
-# shellcheck disable=SC2034
 LAST_GUARDED_PATH=''
+MARKER_NAME=${MARKER_NAME:-.smoke-root}
+MARKER_CONTENT=${MARKER_CONTENT:-github-skill-smoke-root v1}
 
 guard_resolve() { node "$RESOLVE_TOOL" "$1"; }
 
@@ -51,6 +54,17 @@ guard_path_contains() {
   return 1
 }
 
+# 标记文件是否合法：必须是普通文件（符号链接不算）、内容必须与 MARKER_CONTENT 完全一致。
+# 光"存在"不够——任意 touch 一个空文件就能接管一个有内容的目录，那等于没护栏。
+guard_marker_ok() { # <目录>
+  local marker="$1/$MARKER_NAME" content
+  [ -e "$marker" ] || return 1
+  [ -L "$marker" ] && return 1
+  [ -f "$marker" ] || return 1
+  content=$(cat -- "$marker" 2>/dev/null) || return 1
+  [ "$content" = "$MARKER_CONTENT" ]
+}
+
 guard_is_real_dir() { # candidate 是否落在真实目录树（HOME / dsh 根 / agents 根）里
   local real=$1
   local candidate=$2
@@ -60,6 +74,33 @@ guard_is_real_dir() { # candidate 是否落在真实目录树（HOME / dsh 根 /
   [ -n "$resolved" ] || return 1
   if [ "$candidate" = "$resolved" ]; then return 0; fi
   guard_path_contains "$resolved" "$candidate"
+}
+
+# --init-root 的认领范围：只允许 $PWD / $TMPDIR / $RUNNER_TEMP 之下，系统目录前缀一律拒。
+guard_init_root_ok() { # <normalized candidate>
+  local candidate=$1
+  local prefix
+  for prefix in /etc /usr /bin /sbin /var /opt /root /home /proc /sys /dev /boot /lib /lib64; do
+    if [ "$candidate" = "$prefix" ] || guard_path_contains "$prefix" "$candidate"; then
+      guard_reject "--init-root 拒绝系统目录前缀 $prefix：$candidate"
+      return 1
+    fi
+  done
+  local base resolved allowed=0
+  for base in "$PWD" "${TMPDIR:-}" "${RUNNER_TEMP:-}"; do
+    [ -n "$base" ] || continue
+    resolved=$(guard_resolve "$base" 2>/dev/null) || continue
+    [ -n "$resolved" ] || continue
+    if [ "$candidate" = "$resolved" ] || guard_path_contains "$resolved" "$candidate"; then
+      allowed=1
+      break
+    fi
+  done
+  if [ "$allowed" -ne 1 ]; then
+    guard_reject "--init-root 只允许认领 \$PWD / \$TMPDIR / \$RUNNER_TEMP 之下的空目录；$candidate 不在其中（要认领仓库外目录，先 cd 到它的父目录再跑）"
+    return 1
+  fi
+  return 0
 }
 
 guard_smoke_root_ok() { # <normalized>；0 = 允许当 SMOKE_ROOT（也就是允许被整体删除）
@@ -102,7 +143,7 @@ guard_smoke_root_ok() { # <normalized>；0 = 允许当 SMOKE_ROOT（也就是允
 
   # --- B 与位置无关的内容判据 ---------------------------------------------
   # 位置白名单挡不住「兄弟目录」：本仓所有 worktree 都是兄弟。所以除「不存在」「空目录」
-  # 「带 .smoke-root 标记」以外，任何有内容的目录都不许当冒烟根。
+  # 「有合法标记」之外，任何有内容的目录都不许当冒烟根。
   if [ -e "$candidate" ]; then
     if [ ! -d "$candidate" ]; then
       guard_reject "存在但不是目录：$candidate"
@@ -112,10 +153,14 @@ guard_smoke_root_ok() { # <normalized>；0 = 允许当 SMOKE_ROOT（也就是允
       guard_reject "含 .git：$candidate 看起来是一份 git 检出（别人的 worktree 或 clone），拒绝把它当冒烟根"
       return 1
     fi
-    if [ ! -f "$candidate/$MARKER_NAME" ]; then
+    if ! guard_marker_ok "$candidate"; then
+      if [ -e "$candidate/$MARKER_NAME" ]; then
+        guard_reject "$candidate 里的 $MARKER_NAME 不是合法标记（内容必须是 '$MARKER_CONTENT' 且不能是符号链接）：拒绝把它当冒烟根"
+        return 1
+      fi
       stranger=$(find "$candidate" -mindepth 1 -maxdepth 1 ! -name "$MARKER_NAME" -print -quit 2>/dev/null)
       if [ -n "$stranger" ]; then
-        guard_reject "存在且非空、又没有 $MARKER_NAME 标记（例如 $(basename "$stranger")）：拒绝把有内容的目录当冒烟根"
+        guard_reject "存在且非空、又没有合法 $MARKER_NAME 标记（例如 $(basename "$stranger")）：拒绝把有内容的目录当冒烟根"
         return 1
       fi
     fi
@@ -129,11 +174,11 @@ guard_smoke_root_ok() { # <normalized>；0 = 允许当 SMOKE_ROOT（也就是允
     guard_reject "默认 SMOKE_ROOT 必须落在 $ALLOWED_PARENT/ 之下，实际是 $candidate"
     return 1
   fi
-  if [ -f "$candidate/$MARKER_NAME" ]; then
+  if guard_marker_ok "$candidate"; then
     return 0
   fi
   if [ "$INIT_ROOT" -ne 1 ]; then
-    guard_reject "显式 --root 只允许落在 $ALLOWED_PARENT/ 之下，或目录内含 $MARKER_NAME 标记文件；$candidate 都没有（想认领空目录就加 --init-root）"
+    guard_reject "显式 --root 只允许落在 $ALLOWED_PARENT/ 之下，或目录内含合法 $MARKER_NAME 标记；$candidate 都没有（想认领空目录就加 --init-root）"
     return 1
   fi
   # --init-root 也不许把标记写进真实 HOME / 真实 dsh 根 / 真实 agents 根
@@ -144,6 +189,7 @@ guard_smoke_root_ok() { # <normalized>；0 = 允许当 SMOKE_ROOT（也就是允
       return 1
     fi
   done
+  guard_init_root_ok "$candidate" || return 1
   return 0
 }
 
