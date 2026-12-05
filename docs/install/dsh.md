@@ -4,7 +4,7 @@
 
 ## 版本下限
 
-**`>=0.2.0`**。插件包在 `packages/dsh-skill-github/package.json` 里用 `engines.dsh` 声明 `">=0.2.0 <0.3.0"`。本机 `0.2.2-rc.5` 实测 `dsh plugin` 存在，并把剩余参数转发给 profile 目录里的 pnpm；**0.2.0 以下未验证**。
+**`>=0.2.0`**。这个下限是插件包的设计要求：包内 `engines.dsh` 应声明 `">=0.2.0 <0.3.0"`（多宿主适配方案 §4.4⑤）。**该字段当前尚未落地**——`packages/dsh-skill-github/package.json` 现在只有 `name` 与 `version`，`engines` / `dsh` 两项由后续包清单卡补齐。本机 `0.2.2-rc.5` 实测 `dsh plugin` 存在，并把剩余参数转发给 profile 目录里的 pnpm；**0.2.0 以下未验证**。
 
 ## 一条命令
 
@@ -20,9 +20,11 @@ dsh plugin --profile web add @casper-mars/dsh-skill-github
 
 ## 装完是什么形态
 
-npm 插件包。包内的 `dsh.bundle.patch` 声明负责激活层——缺这条声明，包装得上但不激活任何层。
+设计要求是 npm 插件包，包内声明 `dsh.bundle.patch` 指向 `./cordis.patch.yml` 来激活层——缺这条声明，包装得上但不激活任何层。
 
-技能内容的唯一来源是 `skills/github/SKILL.md`；包内的 `skills/` 是 prepack 阶段从仓库根拷贝的产物，不进 git。
+**这几点当前都尚未落地**：`packages/dsh-skill-github/` 下现在只有 `package.json`，还没有 `dsh` 字段、`cordis.patch.yml`、provider 代码与 prepack 脚本，也没有包内 `skills/` 目录；这些由后续包实现卡补齐。
+
+技能内容的唯一来源是仓库根的 `skills/github/SKILL.md`；包内 `skills/` 设计上由 prepack 从仓库根拷贝生成、不进 git（同样尚未落地）。
 
 ## 验证状态
 
@@ -32,12 +34,12 @@ npm 插件包。包内的 `dsh.bundle.patch` 声明负责激活层——缺这�
 
 ## 同名技能覆盖时的表现
 
-DSH 的判据是 candidate `rank` 小者胜，同 rank 再看 provider 注册顺序。包内 provider 取 `rank = 250`，于是：
+DSH 的判据是 candidate `rank` 小者胜，同 rank 再看 provider 注册顺序。设计要求包内 provider 取 `rank = 250`（provider 代码尚未落地），届时：
 
 - 项目级 `.dsh/skills`(100) 与 `.agents/skills`(200) 压过包；
 - 包（250）压 `$DSH_HOME/skills`(400)、`~/.agents/skills`(500) 与 `bundled`(600)。
 
-这换来两件事：开发期在仓库里改内容立即可见；装包的用户不会被一份陈旧的 `~/.agents/skills/github` 盖住。反过来的代价是"故意在用户级放同名覆盖"对包用户不成立。rank 250 的实际落点依赖 L4 实测，本轮未执行。
+按这个设计，开发期在仓库里改内容应当立即可见；装包的用户不会被一份陈旧的 `~/.agents/skills/github` 盖住。反过来的代价是"故意在用户级放同名覆盖"对包用户不成立。rank 250 的实际落点依赖 L4 实测，本轮未执行。
 
 ## 能力不足时的降级
 

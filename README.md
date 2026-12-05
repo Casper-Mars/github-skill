@@ -6,7 +6,7 @@
 
 每个宿主一条可复制命令：
 
-- [DSH](docs/install/dsh.md) —— npm 插件包
+- [DSH](docs/install/dsh.md) —— npm 插件包（包尚未发布）
 - [Claude Code](docs/install/claude-code.md) —— `.claude-plugin/` 插件
 - [Codex](docs/install/codex.md) —— `~/.agents/skills` 目录软链
 - [OpenClaw](docs/install/openclaw.md) —— bundle

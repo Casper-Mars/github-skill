@@ -4,7 +4,7 @@
 
 | 宿主 | 最低版本 | 技能加载路径 | 安装形态 | 验证状态 |
 |---|---|---|---|---|
-| DSH | `>=0.2.0` | `.dsh/skills`(100)、`.agents/skills`(200)、`customSkillDirs`(300)、`$DSH_HOME/skills`(400)、`~/.agents/skills`(500)、`bundled`(600)，包内 `skills/` 经 provider 注入 | npm 插件包，`dsh.bundle` 自动激活 | 未执行 |
+| DSH | `>=0.2.0` | `.dsh/skills`(100)、`.agents/skills`(200)、`customSkillDirs`(300)、`$DSH_HOME/skills`(400)、`~/.agents/skills`(500)、`bundled`(600)；包内 `skills/` 经 provider 注入属设计要求，provider 尚未落地 | 设计要求为 npm 插件包（包内 `dsh.bundle.patch` 激活层）；包尚未发布，`dsh` 字段未落地 | 未执行 |
 | Claude Code | `v2.1.292` | `.claude/skills/<name>`、`~/.claude/skills`、插件内 `skills/` | `.claude-plugin/` 插件（marketplace 安装） | 未执行 |
 | Codex | `v0.95.0` | `.agents/skills`（当前目录逐级到仓库根）、`~/.agents/skills`、`$CODEX_HOME/skills` | 目录软链（同时被 DSH 与 OpenClaw 读取） | 未执行 |
 | OpenClaw | 未核实 | `<ws>/skills`、`<ws>/.agents/skills`、`~/.agents/skills`、`skills.load.extraDirs`、插件 bundle 技能根 | bundle（根 `plugin.json` → Agent Plugins；实际先命中 `.claude-plugin/` → Claude bundle） | 未核实 |
@@ -23,9 +23,9 @@
 
 ## 同名技能冲突怎么排查
 
-同一台机器上同时存在包里的技能与本地拷贝时，四家的判据不一样：
+同一台机器上同时出现多份同名技能（例如将来的包内技能与手工拷贝）时，四家的判据不一样：
 
-- **DSH**：candidate `rank` 小者胜，同 rank 再看 provider 注册顺序。包内 provider 取 250，于是项目级 `.dsh/skills`(100) 与 `.agents/skills`(200) 压过包，包压 `$DSH_HOME/skills`(400)、`~/.agents/skills`(500) 与 `bundled`(600)。代价是"故意在用户级放同名覆盖"对包用户不成立；rank 250 的实际落点依赖 L4 实测，本轮未执行。
+- **DSH**：candidate `rank` 小者胜，同 rank 再看 provider 注册顺序。设计要求包内 provider 取 250（provider 代码尚未落地），届时项目级 `.dsh/skills`(100) 与 `.agents/skills`(200) 压过包，包压 `$DSH_HOME/skills`(400)、`~/.agents/skills`(500) 与 `bundled`(600)。代价是"故意在用户级放同名覆盖"对包用户不成立；rank 250 的实际落点依赖 L4 实测，本轮未执行。
 - **OpenClaw**：同名按来源优先级取胜，插件根保持不变。排查顺序 `<ws>/skills` → `<ws>/.agents/skills` → `~/.agents/skills` → 插件 bundle。
 - **Codex**：同名不合并，两个都可能出现在选择器里。装了包就别再软链。
 - **Claude Code**：同名按来源决定 `/name` 跑哪一个，比较时忽略大小写与空白。装了插件就不要再拷一份到 `~/.claude/skills`。
