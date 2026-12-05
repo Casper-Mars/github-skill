@@ -55,6 +55,7 @@ gs_init() { # $1 = 脚本短名（preflight / repo-context / pr-context / review
   GS_OUT=""
   GS_ERR=""
   GS_RC=0
+  GS_TIMED_OUT=0
   GS_STATUS=""
   GS_BODY=""
   GS_CTX='{}'
@@ -206,6 +207,9 @@ gs_shrink_json() { # $1 = json $2 = 上限字节；逐级收缩直到落进硬�
   printf '%s' "$json"
 }
 
+# 输出体积的下限说明：GHSKILL_MAX_BYTES 再小，封套本身（schema_version / ok / truncated
+# 及必要识别字段）也无法压到上限以下——最小封套长度就是输出下限，payload 部分会被削到只剩
+# 骨架（见 gs_shrink_json 第 5/6 级），但契约字段不会为了凑字节数被删掉。
 gs_emit() { # $1 = json $2 = 退出码
   local json=$1 code=$2
   GS_EMITTED=1
@@ -300,39 +304,79 @@ gs_dep_missing() { # $1 退出码 $2 依赖名 $3 说明；不依赖 jq 也能�
 # 外部命令：超时保护（GHSKILL_TIMEOUT，绝不 hang）
 # ---------------------------------------------------------------------------
 
-gs_run_watchdog() { # 没有 timeout(1) 时的看门狗：后台跑 + 轮询 + 超时终止
-  local pid waited=0 limit
-  limit=$((GS_TIMEOUT * 10))
-  "$@" &
-  pid=$!
-  while kill -0 "$pid" 2>/dev/null; do
-    if [ "$waited" -ge "$limit" ]; then
-      kill -TERM "$pid" 2>/dev/null || true
-      sleep 0.3 2>/dev/null || true
-      kill -KILL "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-      return 124
-    fi
-    sleep 0.1 2>/dev/null || true
-    waited=$((waited + 1))
-  done
-  wait "$pid"
-}
-
-gs_run() { # $@ = 命令；结果写 GS_OUT / GS_ERR / GS_RC
-  local rc=0
+# 超时判定只认 GS_TIMED_OUT 标记，不用退出码区间猜：
+# git 在非 git 目录里返回 128、gh 也可能返回各种非零码，用「-ge 124」会把普通失败误判成超时。
+gs_run() { # $@ = 命令；结果写 GS_OUT / GS_ERR / GS_RC / GS_TIMED_OUT
+  local rc=0 start end pid waited limit grace outf errf
   GS_OUT=""
   GS_ERR=""
   GS_RC=0
-  if gs_have timeout; then
-    GS_OUT=$(timeout -k 2 "$GS_TIMEOUT" "$@" 2>"${GS_ERR_FILE:-/dev/null}") || rc=$?
+  GS_TIMED_OUT=0
+  start=$(gs_now_ms)
+
+  if [ -n "${GS_TMP:-}" ]; then
+    # 输出统一落临时文件，不用命令替换接管道：看门狗到点 kill 直接子进程后，
+    # 即使孙进程还攥着 fd 也不会让本函数等待（这是没有 timeout(1) 的 macOS 上的主路径）。
+    outf="$GS_TMP/stdout"
+    errf="$GS_TMP/stderr"
+    if : > "$outf" 2>/dev/null; then :; else outf=/dev/null; fi
+    if : > "$errf" 2>/dev/null; then :; else errf=/dev/null; fi
+
+    if gs_have timeout; then
+      timeout -k 2 "$GS_TIMEOUT" "$@" > "$outf" 2> "$errf"
+      rc=$?
+    else
+      "$@" > "$outf" 2> "$errf" &
+      pid=$!
+      waited=0
+      limit=$((GS_TIMEOUT * 10))
+      while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$limit" ]; then
+          GS_TIMED_OUT=1
+          kill -TERM "$pid" 2>/dev/null || true
+          grace=0
+          while kill -0 "$pid" 2>/dev/null && [ "$grace" -lt 3 ]; do
+            sleep 0.1 2>/dev/null || true
+            grace=$((grace + 1))
+          done
+          kill -KILL "$pid" 2>/dev/null || true
+          break
+        fi
+        sleep 0.1 2>/dev/null || true
+        waited=$((waited + 1))
+      done
+      if [ "$GS_TIMED_OUT" = 1 ]; then
+        rc=124
+        wait "$pid" 2>/dev/null || true
+      else
+        wait "$pid"
+        rc=$?
+      fi
+    fi
+
+    GS_OUT=$(cat "$outf" 2>/dev/null) || GS_OUT=""
+    GS_ERR=$(cat "$errf" 2>/dev/null) || GS_ERR=""
   else
-    GS_OUT=$(gs_run_watchdog "$@" 2>"${GS_ERR_FILE:-/dev/null}") || rc=$?
+    # 极端场景（PATH 受限导致建不了临时目录）：退回命令替换，此时只有 timeout(1) 能给保护
+    if gs_have timeout; then
+      GS_OUT=$(timeout -k 2 "$GS_TIMEOUT" "$@" 2>/dev/null) || rc=$?
+    else
+      GS_OUT=$("$@" 2>/dev/null) || rc=$?
+    fi
   fi
+
   GS_RC=$rc
-  if [ -s "${GS_ERR_FILE:-/dev/null}" ] 2>/dev/null; then
-    GS_ERR=$(cat "${GS_ERR_FILE:-/dev/null}" 2>/dev/null) || GS_ERR=""
-  fi
+  end=$(gs_now_ms)
+  # timeout(1) 触发的 124/137 再用墙钟复核：命令自己返回 124 之类不算超时
+  case "${rc}" in
+    124 | 137)
+      if [ "${GS_TIMED_OUT}" = 0 ] && [ -n "${start:-}" ] && [ -n "${end:-}" ]; then
+        if [ $((end - start)) -ge $((GS_TIMEOUT * 1000 - 200)) ]; then
+          GS_TIMED_OUT=1
+        fi
+      fi
+      ;;
+  esac
   return 0
 }
 
@@ -413,8 +457,9 @@ gs_gh_api() { # $@ = gh api 参数（内部自动加 --include 以拿到状态�
   GS_STATUS=""
   GS_BODY=""
   gs_run gh api --include "$@"
-  # 超时必须在读状态码之前判：命令挂起时 GS_OUT 可能已经带上了 200 头，按状态码走会误判成仓库问题
-  if [ "${GS_RC:-0}" -ge 124 ] 2>/dev/null; then
+  # 超时必须在读状态码之前判：命令挂起时 GS_OUT 可能已经带上了 200 头，按状态码走会误判成仓库问题；
+  # 只认 gs_run 置的 GS_TIMED_OUT，不看退出码（git 的 128 之类普通失败不是超时）
+  if [ "${GS_TIMED_OUT:-0}" = 1 ]; then
     gs_fail 20 repo_unreachable "外部命令在 ${GS_TIMEOUT}s 内未返回（已按超时终止）" \
       "$(printf '%s' "${GS_CTX:-{\}}" | gs_merge_json "{\"timeout_seconds\":${GS_TIMEOUT},\"timeout\":true}")"
   fi
@@ -424,7 +469,7 @@ gs_gh_api() { # $@ = gh api 参数（内部自动加 --include 以拿到状态�
 
 gs_fail_status() { # $1 = 404 归属：repo（仓库级）| object（对象级）
   local kind=${1:-repo} status=${GS_STATUS:-} remaining
-  if [ "${GS_RC:-0}" -ge 124 ] 2>/dev/null; then
+  if [ "${GS_TIMED_OUT:-0}" = 1 ]; then
     gs_fail 20 repo_unreachable "外部命令在 ${GS_TIMEOUT}s 内未返回（已按超时终止）" \
       "$(printf '%s' "${GS_CTX:-{\}}" | gs_merge_json "{\"timeout_seconds\":${GS_TIMEOUT}}")"
   fi
@@ -475,6 +520,9 @@ gs_gql_rate_limited() { # 输出 1 表示 errors 里带 RATE_LIMITED
   printf '%s' "${GS_BODY:-}" | jq -r '[.errors[]? | select((.type // "") == "RATE_LIMITED")] | length' 2>/dev/null
 }
 
+# 注意：gh api graphql 实际发的是 HTTP POST。这里表达的是 GraphQL 只读查询的语义
+# （读什么由查询文档体决定），不是写操作；L3 的 stub 断言按「端点 + 文档体」判定，
+# 不要按 argv 里的 POST 字面判定成写路径。本文件与四条脚本都不发任何 REST 写方法。
 gs_graphql() { # $1 = 查询文本，其余为 gh 的 -f/-F 参数
   local query=$1
   shift
@@ -526,7 +574,9 @@ gs_resolve_repo() { # $1 = --repo 的取值（可为空）；结果写 GS_REPO /
       gs_usage "无法确定目标仓库：未给 --repo、未设 GHSKILL_REPO，且当前环境没有 git 可读远端 origin"
     fi
     gs_run git remote get-url origin
-    if [ "${GS_RC:-0}" -ge 124 ] 2>/dev/null; then
+    # 只有真的超时才给 20；git 的非零退出（不在 git 仓库里返回 128、没有 origin 等）
+    # 一律按「三级都没解析出仓库」处理 → 4，不能拿退出码大小猜超时
+    if [ "${GS_TIMED_OUT:-0}" = 1 ]; then
       gs_fail 20 repo_unreachable "读取本地 git 远端在 ${GS_TIMEOUT}s 内未返回（已按超时终止）" \
         "$(printf '%s' "${GS_CTX:-{\}}" | gs_merge_json "{\"timeout_seconds\":${GS_TIMEOUT},\"timeout\":true}")"
     fi
