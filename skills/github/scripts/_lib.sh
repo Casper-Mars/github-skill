@@ -4,8 +4,11 @@
 #
 # 契约来源：多宿主适配技术方案 §5.1（输出封套、7 个闭合退出码、仓库解析三级顺序）
 #           与 §6.3（失败路径逐条对应退出码）。
-# 退出码闭合：0 / 4 / 10 / 11 / 12 / 20 / 21 / 30。脚本里不出现 1，任何未显式转码的失败
-#           都由 gs_on_exit 兜底成 20 并在 message 里标明 internal，避免把 bash 自己的 1 漏给调用方。
+# 退出码：契约内失败只用 0 / 4 / 10 / 11 / 12 / 20 / 21 / 30，且码与 error.code 一一对应
+#         （4 usage / 10 dep_missing / 11 unauth / 12 scope_missing / 20 repo_unreachable /
+#          21 not_found / 30 rate_limited）。1 按 §5.1 注「留给脚本内部意外错误（未捕获），
+#          不在契约内」，只用于脚本缺陷兜底：此时仍输出单行 JSON 封套（error.code=internal_error、
+#          detail.internal=true），stderr 保留 k=v 诊断，CI 遇到 1 即判失败并要求修脚本。
 # 只读：不调用任何 gh 写子命令、不改任何远端状态、不在仓库内落文件；唯一写盘位置是
 #       系统临时目录里的一个临时目录（存 gh 的 stderr），退出时删除。
 # 凭据：不读取、不拼接、不回显令牌与认证头；stderr 只写 k=v 诊断行。
@@ -82,8 +85,10 @@ gs_on_exit() {
   local rc=$?
   if [ "${GS_EMITTED:-0}" != 1 ]; then
     GS_EMITTED=1
-    # 兜底转码：绝不让 bash 的 1 成为对外退出码
-    gs_fail 20 repo_unreachable "内部兜底：脚本在写出封套前异常终止（原退出码 ${rc}）" '{"internal":true}'
+    # 契约内的可预期失败都在各自分支 emit 过了，走到这里只剩脚本缺陷：按方案 §5.1 注给 1。
+    # 先清临时目录再输出，保证错误路径也不留 tmp.*
+    gs_cleanup
+    gs_fail 1 internal_error "脚本内部意外错误（未捕获，原退出码 ${rc}）：请修脚本" '{"internal":true}'
   fi
   gs_cleanup
   exit "$rc"
@@ -159,20 +164,44 @@ gs_shrink_json() { # $1 = json $2 = 上限字节；逐级收缩直到落进硬�
       ' 2>/dev/null) || { printf "%s" "$json"; return 0; }
       continue
     fi
-    # 第 4 级：只留标量、计数与对象，数组整体省略
+    # 第 4 级：数组清空、长字符串截 128，字段与总数全保留
     if [ "$stage" = strings ]; then
       stage=minimal
       json=$(printf '%s' "$json" | jq -c '
-        with_entries(select((.value | type) != "array" and ((.value | type) != "string" or (.value | length) <= 128)))
+        with_entries(
+          if (.value | type) == "array" then .value = []
+          elif (.value | type) == "string" and (.value | length) > 128 then .value = .value[0:128]
+          else . end
+        )
+        | .truncated = true
+      ' 2>/dev/null) || { printf "%s" "$json"; return 0; }
+      continue
+    fi
+    # 第 5 级：只保留识别字段（编号 / 仓库 / 计数）与 *_total、*_returned
+    if [ "$stage" = minimal ]; then
+      stage=skeleton
+      json=$(printf '%s' "$json" | jq -c '
+        with_entries(
+          select(
+            (.key as $k | ["schema_version", "ok", "error", "number", "repo", "repo_source", "counts", "truncated", "payload_omitted"] | index($k) != null)
+            or (.key | endswith("_total"))
+            or (.key | endswith("_returned"))
+          )
+          | if (.value | type) == "string" and (.value | length) > 64 then .value = .value[0:64] else . end
+        )
         | .truncated = true
         | .payload_omitted = true
       ' 2>/dev/null) || { printf "%s" "$json"; return 0; }
       continue
     fi
-    # 第 5 级：只剩封套骨架（硬上限的最后兜底）
+    # 第 6 级：只剩骨架识别字段（编号 / 仓库 / 总数），保证落进硬上限
     json=$(printf '%s' "$json" | jq -c '
       {schema_version: (.schema_version // 1), ok: (.ok // false), truncated: true, payload_omitted: true}
+      + (if (.number | type) == "number" then {number: .number} else {} end)
+      + (if (.repo | type) == "string" then {repo: (.repo[0:64])} else {} end)
+      + (with_entries(select(.key | endswith("_total"))))
     ' 2>/dev/null) || { printf "%s" "$json"; return 0; }
+    break
   done
   printf '%s' "$json"
 }
@@ -190,6 +219,31 @@ gs_emit() { # $1 = json $2 = 退出码
   exit "$code"
 }
 
+gs_static_envelope() { # $1 退出码 $2 error.code $3 message；jq 不可用时的静态封套，码与 code 一一对应
+  local num=$1 ec=$2 msg=$3 reset_at
+  case "${num}:${ec}" in
+    4:usage) printf '%s' '{"schema_version":1,"ok":false,"error":{"code":"usage","message":"入参错误"}}' ;;
+    10:dep_missing) printf '%s' '{"schema_version":1,"ok":false,"error":{"code":"dep_missing","message":"必需依赖缺失","detail":{"dep":"gh"}}}' ;;
+    11:unauth) printf '%s' '{"schema_version":1,"ok":false,"error":{"code":"unauth","message":"gh 未认证或凭据已失效"}}' ;;
+    12:scope_missing) printf '%s' '{"schema_version":1,"ok":false,"error":{"code":"scope_missing","message":"凭据权限不足"}}' ;;
+    20:repo_unreachable) printf '%s' '{"schema_version":1,"ok":false,"error":{"code":"repo_unreachable","message":"目标仓库不可达（不存在、无权限或网络失败）"}}' ;;
+    21:not_found) printf '%s' '{"schema_version":1,"ok":false,"error":{"code":"not_found","message":"目标对象不存在"}}' ;;
+    30:rate_limited)
+      reset_at=""
+      if date -u -d "@0" +%Y >/dev/null 2>&1; then
+        reset_at=$(date -u -d "@$(( $(date +%s 2>/dev/null || echo 0) + 60 ))" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || reset_at=""
+      fi
+      if [ -n "$reset_at" ]; then
+        printf '{"schema_version":1,"ok":false,"error":{"code":"rate_limited","message":"触发 GitHub 限流"},"rate_limit":{"reset_at":"%s"}}\n' "$reset_at"
+      else
+        printf '%s' '{"schema_version":1,"ok":false,"error":{"code":"rate_limited","message":"触发 GitHub 限流","detail":{"rate_limit_unavailable":true}}}'
+      fi
+      ;;
+    1:internal_error) printf '%s' '{"schema_version":1,"ok":false,"error":{"code":"internal_error","message":"脚本内部意外错误（未捕获）：请修脚本","detail":{"internal":true}}}' ;;
+    *) printf '{"schema_version":1,"ok":false,"error":{"code":"internal_error","message":"脚本内部意外错误（未捕获）","detail":{"internal":true}}}' ;;
+  esac
+}
+
 gs_fail() { # $1 退出码 $2 error.code $3 message $4 detail(json) $5 extra(json)
   local num=$1 ec=$2 msg=$3 detail=${4:-null} extra=${5:-null} json=""
   if gs_have jq; then
@@ -203,11 +257,8 @@ gs_fail() { # $1 退出码 $2 error.code $3 message $4 detail(json) $5 extra(jso
       ' 2>/dev/null) || json=""
   fi
   if [ -z "$json" ]; then
-    if gs_have jq; then
-      json='{"schema_version":1,"ok":false,"error":{"code":"repo_unreachable","message":"构造错误封套时失败（内部错误）","detail":{"internal":true}}}'
-    else
-      json='{"schema_version":1,"ok":false,"error":{"code":"dep_missing","message":"必需依赖缺失","detail":{"dep":"jq"}}}'
-    fi
+    # jq 不可用时用静态封套：退出码与 error.code 仍严格对应，绝不把 4 报成 dep_missing
+    json=$(gs_static_envelope "$num" "$ec" "$msg")
   fi
   gs_emit "$json" "$num"
 }
@@ -362,6 +413,11 @@ gs_gh_api() { # $@ = gh api 参数（内部自动加 --include 以拿到状态�
   GS_STATUS=""
   GS_BODY=""
   gs_run gh api --include "$@"
+  # 超时必须在读状态码之前判：命令挂起时 GS_OUT 可能已经带上了 200 头，按状态码走会误判成仓库问题
+  if [ "${GS_RC:-0}" -ge 124 ] 2>/dev/null; then
+    gs_fail 20 repo_unreachable "外部命令在 ${GS_TIMEOUT}s 内未返回（已按超时终止）" \
+      "$(printf '%s' "${GS_CTX:-{\}}" | gs_merge_json "{\"timeout_seconds\":${GS_TIMEOUT},\"timeout\":true}")"
+  fi
   GS_STATUS=$(gs_http_status "$GS_OUT")
   GS_BODY=$(gs_body_of "$GS_OUT")
 }
@@ -447,20 +503,12 @@ gs_parse_remote_url() { # $1 = 远端 URL → owner/name（拿不到时输出空
   printf '%s' "$path"
 }
 
-gs_git_origin_repo() {
-  local url
-  if ! gs_have git; then return 0; fi
-  gs_run git remote get-url origin
-  if [ "${GS_RC:-0}" -ne 0 ]; then return 0; fi
-  url=${GS_OUT%%$'\n'*}
-  gs_parse_remote_url "$url"
-}
-
-gs_valid_repo_ref() {
-  case "${1:-}" in
-    */*/*) return 0 ;;
+gs_valid_repo_ref() { # 只接受恰好一段斜杠的 owner/name；a/b/c 与空串都非法
+  local ref=${1:-}
+  case "$ref" in
+    '' | */*/*) return 1 ;;
   esac
-  [[ ${1:-} =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]
+  [[ $ref =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]
 }
 
 gs_resolve_repo() { # $1 = --repo 的取值（可为空）；结果写 GS_REPO / GS_REPO_SOURCE / GS_OWNER / GS_REPO_NAME
@@ -472,11 +520,23 @@ gs_resolve_repo() { # $1 = --repo 的取值（可为空）；结果写 GS_REPO /
     GS_REPO=$from_env
     GS_REPO_SOURCE=env
   else
-    from_git=$(gs_git_origin_repo)
-    if [ -z "$from_git" ]; then
+    # 第三级：当前目录 git remote origin。直接在这里调 gs_run（不套 $()），
+    # 这样超时与失败都能在主 shell 里正常转码，而不是在子 shell 里丢掉退出码
+    if ! gs_have git; then
+      gs_usage "无法确定目标仓库：未给 --repo、未设 GHSKILL_REPO，且当前环境没有 git 可读远端 origin"
+    fi
+    gs_run git remote get-url origin
+    if [ "${GS_RC:-0}" -ge 124 ] 2>/dev/null; then
+      gs_fail 20 repo_unreachable "读取本地 git 远端在 ${GS_TIMEOUT}s 内未返回（已按超时终止）" \
+        "$(printf '%s' "${GS_CTX:-{\}}" | gs_merge_json "{\"timeout_seconds\":${GS_TIMEOUT},\"timeout\":true}")"
+    fi
+    if [ "${GS_RC:-0}" -ne 0 ]; then
       gs_usage "无法确定目标仓库：未给 --repo、未设 GHSKILL_REPO、当前目录也读不到 git 远端 origin"
     fi
-    GS_REPO=$from_git
+    GS_REPO=$(gs_parse_remote_url "${GS_OUT%%$'\n'*}")
+    if [ -z "$GS_REPO" ]; then
+      gs_usage "无法确定目标仓库：当前目录 git 远端 origin 解析不出 owner/name"
+    fi
     GS_REPO_SOURCE=git
   fi
   if ! gs_valid_repo_ref "$GS_REPO"; then

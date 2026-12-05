@@ -62,6 +62,10 @@ done
 case "$number" in
   '' | *[!0-9]*) gs_usage "PR 编号必须是正整数：${number:-<空>}" "$GS_USAGE" ;;
 esac
+# 先卡位数再进算术：超过 9 位的编号按入参错误处理，不拿回绕后的数字去查、也不回显回绕值
+if [ "${#number}" -gt 9 ]; then
+  gs_usage "PR 编号超出可处理范围（最多 9 位）：$number" "$GS_USAGE"
+fi
 number_int=$((10#$number))
 if [ "$number_int" -lt 1 ]; then
   gs_usage "PR 编号必须是正整数：$number" "$GS_USAGE"
@@ -70,6 +74,9 @@ fi
 case "$max_files" in
   '' | *[!0-9]*) gs_usage "--max-files 必须是正整数：$max_files" "$GS_USAGE" ;;
 esac
+if [ "${#max_files}" -gt 3 ]; then
+  gs_usage "--max-files 超出可处理范围：$max_files" "$GS_USAGE"
+fi
 max_files_int=$((10#$max_files))
 if [ "$max_files_int" -lt 1 ]; then
   gs_usage "--max-files 必须是正整数：$max_files" "$GS_USAGE"
@@ -86,7 +93,7 @@ if ! gs_have jq; then
 fi
 
 gs_resolve_repo "$repo_flag"
-GS_CTX=$(jq -cn --arg repo "$GS_REPO" --argjson number "$number_int" '{repo: $repo, number: $number}') || GS_CTX='{}'
+GS_CTX=$(jq -cn --arg repo "$GS_REPO" --argjson number "$number_int" '{repo: $repo, number: $number}' 2>/dev/null) || GS_CTX='{}'
 
 # 一次 GraphQL 同时解决两件事：仓库在不在（→20）与 PR 在不在（→21）
 gs_graphql 'query($owner:String!,$name:String!,$number:Int!,$files:Int!){
@@ -125,16 +132,15 @@ repo_gql=$(printf '%s' "$GS_BODY" | jq -c '.data.repository // null' 2>/dev/null
 pr_gql=$(printf '%s' "$GS_BODY" | jq -c '.data.repository.pullRequest // null' 2>/dev/null) || pr_gql=null
 
 if [ "$(gs_gql_rate_limited)" = "1" ]; then
-  gs_fail 30 rate_limited "触发 GitHub 限流" \
-    "$(printf '%s' "$GS_CTX" | gs_merge_json "{\"rate_limit\":{\"reset_at\":\"$(gs_rate_reset_at)\"}}")"
+  gs_fail_rate_limited
 fi
 if [ "$repo_gql" = "null" ]; then
   gs_fail 20 repo_unreachable "目标仓库不可达（不存在或无权限）" \
-    "$(printf '%s' "$GS_CTX" | gs_merge_json "$(jq -cn --arg e "$gql_errors" '{graphql_errors: $e}')")"
+    "$(printf '%s' "$GS_CTX" | gs_merge_json "$(jq -cn --arg e "$gql_errors" '{graphql_errors: $e}' 2>/dev/null)")"
 fi
 if [ "$pr_gql" = "null" ]; then
   gs_fail 21 not_found "PR #$number_int 在 $GS_REPO 里不存在" \
-    "$(printf '%s' "$GS_CTX" | gs_merge_json "$(jq -cn --arg e "$gql_errors" '{graphql_errors: $e}')")"
+    "$(printf '%s' "$GS_CTX" | gs_merge_json "$(jq -cn --arg e "$gql_errors" '{graphql_errors: $e}' 2>/dev/null)")"
 fi
 
 payload=$(jq -cn \
@@ -185,9 +191,9 @@ payload=$(jq -cn \
                end),
       truncated: ((($pr.files.totalCount // 0) > (($pr.files.nodes // []) | length))
                   or (($pr.reviews.totalCount // 0) > (($pr.reviews.nodes // []) | length)))
-    }') || payload=""
+    }' 2>/dev/null) || payload=""
 
 if [ -z "$payload" ]; then
-  gs_fail 20 repo_unreachable "构造 pr-context 封套失败（内部错误）" '{"internal":true}'
+  gs_fail 1 internal_error "构造 pr-context 封套失败（内部错误）：请修脚本" '{"internal":true}'
 fi
 gs_emit "$payload" 0

@@ -52,7 +52,7 @@ if ! gs_have jq; then
 fi
 
 gs_resolve_repo "$repo_flag"
-GS_CTX=$(jq -cn --arg repo "$GS_REPO" --arg src "$GS_REPO_SOURCE" '{repo: $repo, repo_source: $src}') || GS_CTX='{}'
+GS_CTX=$(jq -cn --arg repo "$GS_REPO" --arg src "$GS_REPO_SOURCE" '{repo: $repo, repo_source: $src}' 2>/dev/null) || GS_CTX='{}'
 
 # 1) REST：仓库元信息（permissions 的五个布尔位只有 REST 给得准）
 gs_gh_api "repos/$GS_OWNER/$GS_REPO_NAME"
@@ -88,7 +88,7 @@ if [ "$repo_gql" = "null" ]; then
     gs_fail_rate_limited
   fi
   gs_fail 20 repo_unreachable "目标仓库不可达（不存在或无权限）" \
-    "$(printf '%s' "$GS_CTX" | gs_merge_json "$(jq -cn --arg e "$gql_errors" '{graphql_errors: $e}')")"
+    "$(printf '%s' "$GS_CTX" | gs_merge_json "$(jq -cn --arg e "$gql_errors" '{graphql_errors: $e}' 2>/dev/null)")"
 fi
 
 payload=$(jq -cn \
@@ -121,9 +121,9 @@ payload=$(jq -cn \
         open_prs: ($gql.pullRequests.totalCount // 0),
         open_issues: ($gql.issues.totalCount // 0)
       }
-    }') || payload=""
+    }' 2>/dev/null) || payload=""
 
 if [ -z "$payload" ]; then
-  gs_fail 20 repo_unreachable "构造 repo-context 封套失败（内部错误）" '{"internal":true}'
+  gs_fail 1 internal_error "构造 repo-context 封套失败（内部错误）：请修脚本" '{"internal":true}'
 fi
 gs_emit "$payload" 0

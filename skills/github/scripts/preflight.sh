@@ -2,7 +2,10 @@
 # preflight.sh —— 能力预检（只读）：把 gh / git / jq 的可用性、认证状态与 scope 变成事实 JSON。
 #
 # 用法：preflight.sh
-# 退出码：0 能力齐备 / 4 入参错误 / 10 依赖缺失 / 11 gh 未认证 / 12 scope 不足
+# 退出码：0 能力齐备 / 10 依赖缺失 / 11 gh 未认证 / 12 scope 不足；
+#         1 只留给未捕获的脚本缺陷（方案 §5.1 注：不在契约内，CI 遇到即失败）。
+#         另有一条不一致待方案修订：方案 §5.1 的 preflight 行没列「入参错误」，
+#         本脚本对多余参数按全仓统一口径返回 4 usage，登记在此，不悄悄留着。
 # 契约：多宿主适配技术方案 §5.1 preflight 行 + §6.3 前三条失败路径。
 # 只读、幂等；stderr 只写 k=v 诊断行。
 
@@ -90,32 +93,32 @@ deps_json=$(jq -cn \
   --arg git "$git_version" '
   {gh: {present: true, version: $gh, authenticated: $gh_auth, scopes: $gh_scopes, scopes_known: $scopes_known},
    git: {present: true, version: $git},
-   jq: {present: true}}') || deps_json='{}'
+   jq: {present: true}}' 2>/dev/null) || deps_json='{}'
 
-host_json=$(jq -cn --arg n "$host_name" --arg s "$host_source" '{name: $n, source: $s}') || host_json='{}'
+host_json=$(jq -cn --arg n "$host_name" --arg s "$host_source" '{name: $n, source: $s}' 2>/dev/null) || host_json='{}'
 
 missing_count=$(printf '%s' "$missing_json" | jq 'length' 2>/dev/null) || missing_count=0
 
 if [ "$authenticated" != true ]; then
-  base=$(jq -cn --argjson deps "$deps_json" --argjson host "$host_json" '{deps: $deps, host: $host, ready: false}') || base='{}'
+  base=$(jq -cn --argjson deps "$deps_json" --argjson host "$host_json" '{deps: $deps, host: $host, ready: false}' 2>/dev/null) || base='{}'
   gs_fail 11 unauth "gh 未认证：先在该宿主执行 gh auth login（不要把令牌贴进对话）" \
     '{"hint":"gh auth login"}' "$base"
 fi
 
 if [ "$scopes_known" = true ] && [ "${missing_count:-0}" -gt 0 ]; then
   base=$(jq -cn --argjson deps "$deps_json" --argjson host "$host_json" \
-    '{deps: $deps, host: $host, ready: false}') || base='{}'
+    '{deps: $deps, host: $host, ready: false}' 2>/dev/null) || base='{}'
   gs_fail 12 scope_missing "凭据 scope 不足：缺 repo 或 read:org（用 gh auth refresh -s repo,read:org 补）" \
-    "$(jq -cn --argjson missing "$missing_json" '{missing_scopes: $missing}')" "$base"
+    "$(jq -cn --argjson missing "$missing_json" '{missing_scopes: $missing}' 2>/dev/null)" "$base"
 fi
 
 payload=$(jq -cn \
   --argjson v "$GHSKILL_SCHEMA_VERSION" \
   --argjson deps "$deps_json" \
   --argjson host "$host_json" '
-  {schema_version: $v, ok: true, deps: $deps, host: $host, ready: true}') || payload=""
+  {schema_version: $v, ok: true, deps: $deps, host: $host, ready: true}' 2>/dev/null) || payload=""
 
 if [ -z "$payload" ]; then
-  gs_fail 20 repo_unreachable "构造预检封套失败（内部错误）" '{"internal":true}'
+  gs_fail 1 internal_error "构造预检封套失败（内部错误）：请修脚本" '{"internal":true}'
 fi
 gs_emit "$payload" 0
