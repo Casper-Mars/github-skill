@@ -1,0 +1,12 @@
+# 冒烟用的 --patch overlay：把探针插件插进 profile，读 dsh 自己的技能注册表。
+#
+# dsh 按序叠层：profile 的组合包 → profile 的 cordis.patch.yml → home patch → --patch。
+# 这一层排最后，所以它插进来的探针能看见前面所有层（含本卡 add 进去的 github-skill 包）。
+# name 用相对路径，相对本 patch 文件所在目录解析；探针本身只读，不改 profile。
+- insert:
+    - id: smoke-skill-probe
+      name: './probe.mjs'
+      inject: ['skills']
+      config:
+        # 目录为空时最多等这么久再如实回报空目录（正常情况几百毫秒就有结果）。
+        timeoutMs: 3000

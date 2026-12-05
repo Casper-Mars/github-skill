@@ -1,0 +1,99 @@
+name: smoke
+
+# L4 四宿主装载冒烟（方案 §8 L4、§11 V1）。
+#
+# 触发方式只有两种：手动 workflow_dispatch、每日 nightly（schedule）。
+# **不上 pull_request、不设为必需检查**：它依赖"runner 上真的装了 pin 版本的 dsh"，
+# 装 dsh 这一步失败是环境信号而不是本仓代码信号，挂在每个 PR 上会把噪音当成回归。
+# 判据与取值（通过 / 未执行 / 失败）见 tests/smoke/README.md。
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: '跑哪个宿主（dsh / all）'
+        required: false
+        default: 'dsh'
+  schedule:
+    # nightly：每天 UTC 19:00（北京时间 03:00），趁没人用 runner 时跑
+    - cron: '0 19 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smoke-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dsh-load-smoke:
+    name: DSH 装载冒烟（隔离 DSH_HOME）
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pin node（与 tests/smoke/hosts.json 的实测环境一致）
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+
+      - name: Pin pnpm（与 root package.json 的 packageManager 一致）
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+
+      # 版本号只从 hosts.json 读，别在这个文件里再复制一份，否则两边会漂。
+      - name: 安装 pin 版本的 dsh
+        shell: bash
+        run: |
+          pin=$(node -p 'require("./tests/smoke/hosts.json").hosts.dsh.pin')
+          echo "dsh pin = ${pin}"
+          npm install --global "@deepseek-ai/dsh@${pin}"
+          dsh --version
+        env:
+          npm_config_registry: https://registry.npmjs.org
+
+      - name: L4 装载冒烟（只跑 DSH：另外三家 runner 上没有 CLI，记未执行）
+        shell: bash
+        env:
+          # 手动触发时可用 inputs.host 选 dsh 或 all；nightly 没有输入，走默认 dsh。
+          SMOKE_HOST: ${{ inputs.host || 'dsh' }}
+        run: |
+          status=0
+          bash tests/smoke/run.sh --host "${SMOKE_HOST:-dsh}" > smoke.stdout 2> smoke.stderr || status=$?
+          cat smoke.stderr >&2 || true
+          cat smoke.stdout
+          {
+            echo '### L4 DSH 装载冒烟'
+            echo ''
+            if [ "$status" -eq 0 ]; then
+              echo '通过：DSH 一段全绿（另外三家未执行，见 docs/compat-matrix.md）'
+            else
+              echo "失败，退出码 $status。首个失败点："
+              echo ''
+              echo '```'
+              grep -m 1 '^FAIL\[' smoke.stderr || echo '（stderr 里没有 FAIL 行）'
+              echo '```'
+            fi
+            echo ''
+            echo '<details><summary>完整输出</summary>'
+            echo ''
+            echo '```'
+            cat smoke.stdout
+            echo '```'
+            echo ''
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: 失败时收证据（隔离目录里的日志）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-smoke-artifacts
+          path: |
+            ${{ github.workspace }}/../.smoke/github-skill/artifacts/**
+            smoke.stdout
+            smoke.stderr
+          if-no-files-found: warn
+          retention-days: 7
