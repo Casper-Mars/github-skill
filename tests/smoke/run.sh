@@ -12,26 +12,27 @@
 #   2   「未执行」：至少一个宿主缺 CLI / 版本与 pin 不符，且没有失败——不是失败
 #   64  参数错误，或拒绝使用不合规的 SMOKE_ROOT（护栏）
 #
-# 删除护栏（数据安全）：本脚本每次运行会 `rm -rf` SMOKE_ROOT，所以
-#   1. 先把 SMOKE_ROOT 规范化（tests/smoke/lib/resolve-path.mjs，解析符号链接与 ..）；
-#   2. 只允许白名单位置：默认必须在 `<repo>/..` 之下；显式 --root 必须在该前缀下，
-#      或该目录里存在我们自己的 `.smoke-root` 标记文件（--init-root 会写）；
-#   3. 每一处 `rm -rf` 的目标都过同一个 guard_deletable（含 --clean、含夹具目录、
-#      含 `--expect-skill` 拼出来的技能目录），删除的就是被校验过的那个规范化字符串。
-#   护栏自测：`tests/smoke/selftest-guard.sh`（6 个已知绕过值逐条给出 拒绝 + 原因）。
+# 删除护栏（数据安全）：本脚本每次运行会 rm -rf SMOKE_ROOT，所以
+#   1. 先把 SMOKE_ROOT 规范化（lib/resolve-path.mjs：按段解析符号链接，含悬空目标与
+#      链接后的 ..），判定与删除都只用这个规范化字符串；
+#   2. 三层判据（lib/guard.sh）：基本形状 → 与位置无关的内容判据（含 .git 的目录、非空
+#      又无 .smoke-root 标记的目录一律不许）→ 位置白名单（<repo>/.. 之下，或用标记认领）；
+#   3. 每一处 rm -rf（开跑清空、--clean、夹具目录、--expect-skill 拼出的技能目录）都过同一个
+#      guard_deletable，删的就是被校验过的那个字符串；夹具写入也走同一闸口。
+#   护栏自测：tests/smoke/selftest-guard.sh（绕过值逐条给 拒绝 + 原因，不删任何东西）。
 #
 # 幂等：每次运行先删掉 SMOKE_ROOT 再原地重建，同一台机器连跑两次输出逐字节一致。
 #
 # 环境隔离（硬要求）：dsh 的状态全部落在 SMOKE_ROOT 内（DSH_HOME / XDG_DATA_HOME /
-# DSH_AGENTS_HOME 三个环境变量都指进去），绝不写真实 `~/.dsh`、真实 `~/.agents/skills` 或
-# 任何系统路径——那是本机 harness 自己的配置，改坏会影响所有会话。脚本跑前跑后各拍一张
-# 真实 HOME 快照做对比（dsh-isolation 检查点）。
+# DSH_AGENTS_HOME 三个环境变量都指进去），绝不写真实 ~/.dsh、真实 ~/.agents/skills 或任何
+# 系统路径。证据是跑前跑后对真实 HOME、调用方 dsh 根与 agents 根做**递归**快照对比
+# （lib/home-snapshot.mjs：路径 + 纳秒 mtime + size + inode），不一致就 FAIL 并打印 diff。
 #
 #   用法：
 #     tests/smoke/run.sh --host dsh           # 只跑 DSH（CI 用手动触发）
 #     tests/smoke/run.sh --host claude        # 没有 CLI 的宿主：报未执行 + 缺什么
 #     tests/smoke/run.sh --host all           # 四宿主汇总（默认）
-#     tests/smoke/run.sh --check-root --root <dir>              # 只校验路径护栏，不跑不删
+#     tests/smoke/run.sh --check-root --root <dir>              # 只判定路径护栏，不建不删
 #     tests/smoke/run.sh --root <dir> --init-root --host dsh    # 认领一个仓库外的空目录当 SMOKE_ROOT
 #     tests/smoke/run.sh --host dsh --clean   # 跑完删掉 SMOKE_ROOT
 
@@ -52,6 +53,9 @@ SNAPSHOT_TOOL="$REPO_ROOT/tests/smoke/lib/home-snapshot.mjs"
 MARKER_NAME='.smoke-root'
 DEFAULT_ROOT="$(dirname "$REPO_ROOT")/.smoke/github-skill"
 HOST_ORDER=(dsh claude codex openclaw)
+# SKILL_NAME 与 dsh 宿主侧同款文法（packages/dsh-skill-github/src/index.ts），
+# --expect-skill 也按它校验：否则 '..' 这类值能拼出越界路径、还能让"技能不存在"以错误理由通过。
+SKILL_NAME_RE='^[a-z0-9]+(-[a-z0-9]+)*$'
 
 if [ -n "${SMOKE_ROOT:-}" ]; then ROOT_EXPLICIT=1; else SMOKE_ROOT=$DEFAULT_ROOT; ROOT_EXPLICIT=0; fi
 # 调用方自己的 dsh/agents 根（本机 harness 的配置）：在导出隔离值之前记下来，
@@ -75,9 +79,9 @@ usage() {
 
   --host <dsh|claude|codex|openclaw|all>   要跑的宿主，可重复或逗号分隔；all = 四家（默认）
   --root <dir>      隔离目录（默认 <repo>/../.smoke/github-skill，也可用环境变量 SMOKE_ROOT）
-  --init-root       认领仓库外的目录当 SMOKE_ROOT：在里面写 .smoke-root 标记（只允许空目录/已有标记的目录）
-  --check-root      只做路径护栏校验并打印结论，不跑冒烟、不删任何东西
-  --expect-skill <n>  断言技能名（默认取 tests/smoke/hosts.json 的 skill 字段）
+  --init-root       认领仓库外的空目录当 SMOKE_ROOT（写 .smoke-root 标记；只认空目录/已有标记的目录）
+  --check-root      只做路径护栏判定并打印结论，不建目录、不删目录
+  --expect-skill <n>  断言技能名（kebab-case；默认取 tests/smoke/hosts.json 的 skill 字段）
   --clean           跑完删掉隔离目录（默认保留，留作证据）
   -h, --help        本帮助
 
@@ -116,119 +120,6 @@ for (const key of keys) value = value == null ? undefined : value[key]
 if (Array.isArray(value)) value = value.join("；")
 process.stdout.write(value == null ? "" : String(value))
 ' "$HOSTS_JSON" "$@"
-}
-
-# ---------------------------------------------------------------------------
-# 删除护栏：规范化 → 白名单 → 每个 rm 目标过同一个函数
-# ---------------------------------------------------------------------------
-
-resolve_path() { # resolve_path <path> —— 打印规范化后的绝对路径（解析符号链接与 ..）
-  node "$RESOLVE_TOOL" "$1"
-}
-
-ALLOWED_PARENT=$(resolve_path "$REPO_ROOT/..")
-
-path_contains() { # path_contains <parent> <child> —— parent 是否严格包含 child
-  local parent=$1
-  local child=$2
-  [ "$parent" != "$child" ] || return 1
-  case "$child/" in
-    "$parent"/*) return 0 ;;
-  esac
-  return 1
-}
-
-# 白名单判定：只有两类位置被允许，黑名单永远补不完。
-root_allowed() { # root_allowed <normalized>；原因写进 GUARD_REASON
-  local candidate=$1
-  if [ "$candidate" = '/' ]; then
-    GUARD_REASON='不能是文件系统根 /'
-    return 1
-  fi
-  if [ "$candidate" = "$ALLOWED_PARENT" ]; then
-    GUARD_REASON="不能是 $ALLOWED_PARENT 本身：本脚本会先删掉 SMOKE_ROOT，父目录被删就是灾难"
-    return 1
-  fi
-  # 仓库自身（含 worktree）既不能当 SMOKE_ROOT，也不能被 SMOKE_ROOT 包含：
-  # 前者会删掉交付物本体，后者会连整个检出一起删。这条比黑名单可靠——是包含关系，不是字面串。
-  if [ "$candidate" = "$REPO_ROOT" ]; then
-    GUARD_REASON="不能是仓库根 $REPO_ROOT：本脚本会先删掉 SMOKE_ROOT"
-    return 1
-  fi
-  if path_contains "$candidate" "$REPO_ROOT"; then
-    GUARD_REASON="$candidate 是仓库根的祖先，删它会连 $REPO_ROOT 一起删掉"
-    return 1
-  fi
-  if path_contains "$REPO_ROOT" "$candidate"; then
-    GUARD_REASON="$candidate 落在仓库内（$REPO_ROOT 之下），删它会动到检出内容"
-    return 1
-  fi
-  case "$candidate/" in
-    "$ALLOWED_PARENT"/*) return 0 ;;
-  esac
-  if [ "$ROOT_EXPLICIT" -eq 1 ] && [ -f "$candidate/$MARKER_NAME" ]; then
-    return 0
-  fi
-  if [ "$ROOT_EXPLICIT" -eq 0 ]; then
-    GUARD_REASON="默认 SMOKE_ROOT 必须落在 $ALLOWED_PARENT/ 之下，实际是 $candidate"
-  else
-    GUARD_REASON="显式 --root 只允许落在 $ALLOWED_PARENT/ 之下，或目录内含 $MARKER_NAME 标记文件；$candidate 两者都不满足（缺 $candidate/$MARKER_NAME）"
-  fi
-  return 1
-}
-
-guard_smoke_root() {
-  local normalized
-  normalized=$(resolve_path "$SMOKE_ROOT") || die_usage "路径解析失败：$SMOKE_ROOT"
-  SMOKE_ROOT=$normalized
-  root_allowed "$SMOKE_ROOT" || die_usage "拒绝使用 SMOKE_ROOT=$SMOKE_ROOT：$GUARD_REASON"
-  ROOT_VALIDATED=1
-}
-
-# 唯一的删除/写入闸口：目标必须就是已校验的 SMOKE_ROOT，或落在它下面。
-guard_deletable() { # guard_deletable <path>；通过时把规范化结果放进 LAST_GUARDED_PATH
-  local normalized
-  normalized=$(resolve_path "$1") || {
-    GUARD_REASON="路径解析失败：$1"
-    return 1
-  }
-  if [ "$normalized" = "$SMOKE_ROOT" ]; then
-    if [ "$ROOT_VALIDATED" -ne 1 ]; then
-      GUARD_REASON="SMOKE_ROOT 还没过 root 校验"
-      return 1
-    fi
-    LAST_GUARDED_PATH=$normalized
-    return 0
-  fi
-  case "$normalized/" in
-    "$SMOKE_ROOT"/*)
-      LAST_GUARDED_PATH=$normalized
-      return 0
-      ;;
-  esac
-  GUARD_REASON="不在 SMOKE_ROOT（$SMOKE_ROOT）之下：$normalized（规范化后越界，拒绝）"
-  return 1
-}
-
-safe_rm_rf() { # safe_rm_rf <path> <用途>
-  local purpose=$2
-  guard_deletable "$1" || fail guard-delete "拒绝删除（$purpose）：$1 → $GUARD_REASON"
-  rm -rf -- "$LAST_GUARDED_PATH"
-}
-
-require_writable() { # require_writable <path> <用途> —— 写入目标同样不许越界
-  guard_deletable "$1" || fail guard-write "拒绝写入（$2）：$1 → $GUARD_REASON"
-}
-
-wipe_smoke_root() {
-  guard_deletable "$SMOKE_ROOT" || fail guard-delete "拒绝删除 SMOKE_ROOT：$GUARD_REASON"
-  rm -rf -- "$LAST_GUARDED_PATH"
-}
-
-write_root_marker() {
-  printf '%s\n' \
-    'github-skill L4 smoke root（由 tests/smoke/run.sh 写入；删除这个目录前请确认里面只有冒烟产物）' \
-    >"$SMOKE_ROOT/$MARKER_NAME"
 }
 
 # ---------------------------------------------------------------------------
@@ -279,32 +170,61 @@ case "$SMOKE_ROOT" in
   /*) ;;
   *) die_usage "--root / SMOKE_ROOT 必须是绝对路径（收到 $SMOKE_ROOT）" ;;
 esac
+if ! grep -Eq -- "$SKILL_NAME_RE" <<<"$EXPECT_SKILL"; then
+  die_usage "--expect-skill 必须是 kebab-case（与宿主 SkillRegistry 的 SKILL_NAME 同文法 ^[a-z0-9]+(-[a-z0-9]+)*$）：收到 '$EXPECT_SKILL'"
+fi
 
-# --init-root：在仓库外的目录里写我们自己的标记文件，把"显式认领"这件事留成可审计的一步。
-bootstrap_root_marker() {
-  [ "$ROOT_EXPLICIT" -eq 1 ] || die_usage "--init-root 只能和显式 --root / SMOKE_ROOT 一起用"
+# ---------------------------------------------------------------------------
+# 删除护栏（判定逻辑在 lib/guard.sh，本脚本只负责"判定通过后怎么用"）
+# ---------------------------------------------------------------------------
+
+. "$REPO_ROOT/tests/smoke/lib/guard.sh"
+
+resolve_path() { node "$RESOLVE_TOOL" "$1"; }
+
+ALLOWED_PARENT=$(resolve_path "$REPO_ROOT/..")
+# ALLOWED_PARENT 为空/相对时，guard.sh 里的包含关系会退化成"匹配一切"——这里先挡死。
+if [ -z "$ALLOWED_PARENT" ] || [ "${ALLOWED_PARENT:0:1}" != '/' ]; then
+  die_usage "内部错误：$REPO_ROOT/.. 解析成 '$ALLOWED_PARENT'，护栏无法判定，拒绝运行"
+fi
+
+guard_smoke_root() {
   local normalized
   normalized=$(resolve_path "$SMOKE_ROOT") || die_usage "路径解析失败：$SMOKE_ROOT"
-  [ "$normalized" != '/' ] || die_usage "--init-root 拒绝认领 /"
-  case "$normalized/" in
-    "$ALLOWED_PARENT"/*)
-      # 已经在白名单前缀下，不需要标记
-      SMOKE_ROOT=$normalized
-      return 0
-      ;;
-  esac
-  if [ -d "$normalized" ]; then
-    local stranger
-    stranger=$(find "$normalized" -mindepth 1 -maxdepth 1 ! -name "$MARKER_NAME" 2>/dev/null | head -1)
-    if [ -n "$stranger" ]; then
-      die_usage "--init-root 拒绝认领非空目录 $normalized（里面已经有 $(basename "$stranger") 之类的内容）：换一个空目录，或自己先清空"
-    fi
-  fi
-  mkdir -p "$normalized" || die_usage "建不出 $normalized"
   SMOKE_ROOT=$normalized
+  guard_smoke_root_ok "$SMOKE_ROOT" || die_usage "拒绝使用 SMOKE_ROOT=$SMOKE_ROOT：$GUARD_REASON"
+  ROOT_VALIDATED=1
+}
+
+# 认领：判定在 guard_smoke_root 里已经过了（INIT_ROOT=1 只影响判定），这里才真的建目录 + 写标记。
+# --check-root 走不到这里，所以"只判定不创建"成立。
+bootstrap_root_marker() {
+  if [ -f "$SMOKE_ROOT/$MARKER_NAME" ]; then
+    return 0
+  fi
+  mkdir -p "$SMOKE_ROOT" || fail env "建不出 $SMOKE_ROOT"
+  write_root_marker
+}
+
+write_root_marker() {
   printf '%s\n' \
     'github-skill L4 smoke root（由 tests/smoke/run.sh 写入；删除这个目录前请确认里面只有冒烟产物）' \
     >"$SMOKE_ROOT/$MARKER_NAME"
+}
+
+safe_rm_rf() { # safe_rm_rf <path> <用途>
+  local purpose=$2
+  guard_deletable "$1" || fail guard-delete "拒绝删除（$purpose）：$1 → $GUARD_REASON"
+  rm -rf -- "$LAST_GUARDED_PATH"
+}
+
+require_writable() { # require_writable <path> <用途> —— 写入目标同样不许越界
+  guard_deletable "$1" || fail guard-write "拒绝写入（$2）：$1 → $GUARD_REASON"
+}
+
+wipe_smoke_root() {
+  guard_deletable "$SMOKE_ROOT" || fail guard-delete "拒绝删除 SMOKE_ROOT：$GUARD_REASON"
+  rm -rf -- "$LAST_GUARDED_PATH"
 }
 
 # ---------------------------------------------------------------------------
@@ -346,13 +266,16 @@ write_fixture_skill() { # write_fixture_skill <dir> <name> <description>
   } >"$1/SKILL.md"
 }
 
-real_home_snapshot() { # 真实 HOME（以及调用方自己的 dsh/agents 根）里相关路径的存在性与 mtime
-  local targets=("$HOME/.dsh" "$HOME/.dsh/profiles" "$HOME/.agents" "$HOME/.agents/skills")
+real_home_snapshot() { # 真实 HOME / 调用方 dsh 根 / agents 根的递归快照（不创建任何东西）
+  local targets=(
+    "$HOME/.dsh"
+    "$HOME/.agents"
+  )
   if [ -n "$PARENT_DSH_HOME" ]; then
-    targets+=("$PARENT_DSH_HOME/profiles" "$PARENT_DSH_HOME/skills")
+    targets+=("$PARENT_DSH_HOME" "$PARENT_DSH_HOME/cordis.patch.yml")
   fi
   if [ -n "$PARENT_AGENTS_HOME" ]; then
-    targets+=("$PARENT_AGENTS_HOME/skills")
+    targets+=("$PARENT_AGENTS_HOME")
   fi
   local unique=() path seen
   for path in "${targets[@]}"; do
@@ -362,7 +285,10 @@ real_home_snapshot() { # 真实 HOME（以及调用方自己的 dsh/agents 根�
     done
     [ "$seen" -eq 0 ] && unique+=("$path")
   done
-  node "$SNAPSHOT_TOOL" "${unique[@]}"
+  # sessions / cache / logs / runtime / tmp 是并发会话自己的运行目录，会自然变化；
+  # 跳过它们才能把"我们有没有写"这件事看清（覆盖边界写在 README）。
+  node "$SNAPSHOT_TOOL" --skip sessions --skip cache --skip logs --skip runtime --skip tmp \
+    "${unique[@]}"
 }
 
 run_dsh() {
@@ -404,7 +330,7 @@ run_dsh() {
       fail isolation "探针 cwd 落在 git 仓库 $toplevel 内：项目级技能根会串进来，换 SMOKE_ROOT"
     fi
   fi
-  # 隔离证据的"跑前"快照：跑完再拍一张对比，两张一致才证明真实 HOME 没被碰过。
+  # 隔离证据的"跑前"快照：跑完再拍一张，逐字节一致才证明真实 HOME 没被创建/改写。
   local home_before
   home_before=$(real_home_snapshot)
 
@@ -532,7 +458,7 @@ if (declared || bundled) {
   catalog_assert dsh-skill-gone "$PROBE_OUT" --skill "$EXPECT_SKILL" --expect absent
   pass dsh-skill-gone "$CATALOG_LINE"
 
-  # --- 隔离证据：真实 HOME 跑前跑后一致 --------------------------------
+  # --- 隔离证据：真实 HOME（递归）跑前跑后一致 --------------------------
   local home_after
   home_after=$(real_home_snapshot)
   if [ "$home_before" != "$home_after" ]; then
@@ -540,7 +466,7 @@ if (declared || bundled) {
     printf '%s\n' "$home_after" >"$ARTIFACTS/home-after.txt"
     fail dsh-isolation "真实 HOME 在冒烟期间发生了变化（对比 $ARTIFACTS/home-before.txt 与 home-after.txt）：\n$(diff <(printf '%s\n' "$home_before") <(printf '%s\n' "$home_after") | head -10)"
   fi
-  pass dsh-isolation "真实 HOME 与调用方 dsh/agents 根未被创建/修改（跑前跑后快照逐字节一致：$(printf '%s' "$home_after" | tr '\n' ' ')）；DSH_HOME=$DSH_HOME XDG_DATA_HOME=$XDG_DATA_HOME DSH_AGENTS_HOME=$DSH_AGENTS_HOME"
+  pass dsh-isolation "真实 HOME / dsh 根 / agents 根未被创建或改写（递归快照逐字节一致，共 $(printf '%s\n' "$home_after" | wc -l | tr -d ' ') 条，跳过 sessions/cache/logs/runtime/tmp）；DSH_HOME=$DSH_HOME XDG_DATA_HOME=$XDG_DATA_HOME DSH_AGENTS_HOME=$DSH_AGENTS_HOME"
 
   RESULT_STATUS[dsh]=通过
   RESULT_DETAIL[dsh]="tgz=$(basename "$tgz")；证据在 $SMOKE_ROOT"
@@ -570,12 +496,13 @@ run_without_cli() { # run_without_cli <host>
 # 主流程
 # ---------------------------------------------------------------------------
 
-if [ "$INIT_ROOT" -eq 1 ]; then bootstrap_root_marker; fi
 guard_smoke_root
 if [ "$CHECK_ROOT" -eq 1 ]; then
-  printf 'ROOT OK: %s（在白名单内：显式=%s）\n' "$SMOKE_ROOT" "$ROOT_EXPLICIT"
+  printf 'ROOT OK: %s（显式=%s，认领=%s，位置白名单=%s）\n' \
+    "$SMOKE_ROOT" "$ROOT_EXPLICIT" "$INIT_ROOT" "$ALLOWED_PARENT"
   exit 0
 fi
+if [ "$INIT_ROOT" -eq 1 ]; then bootstrap_root_marker; fi
 
 printf 'smoke: root=%s\n' "$SMOKE_ROOT"
 

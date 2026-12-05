@@ -29,7 +29,7 @@ DSH 一段还需要 `dsh` CLI，版本必须等于 `hosts.json` 里的 pin。
 ```bash
 bash tests/smoke/run.sh --host dsh                       # DSH 真宿主冒烟（可重复跑，幂等）
 bash tests/smoke/run.sh --host all                       # 四宿主汇总：通过 / 未执行 逐行给
-bash tests/smoke/selftest-guard.sh                       # 删除护栏自测：7 个绕过值逐条给结论
+bash tests/smoke/selftest-guard.sh                       # 删除护栏自测：14 组判定，绕过值逐条给结论
 bash tests/smoke/run.sh --check-root --root <dir>        # 只校验路径护栏，不跑不删
 ```
 
@@ -98,7 +98,16 @@ dsh 的状态全部落在 `SMOKE_ROOT` 内，三个环境变量的值由脚本�
 | `DSH_AGENTS_HOME` | `<SMOKE_ROOT>/dsh/agents` | DSH 的"用户级技能根"等价替换，替代真实 `~/.agents` |
 
 **绝不触碰**：真实 `~/.dsh`、真实 `~/.agents/skills`、任何系统路径。这不是自说自话：脚本在 DSH 一段运行前后
-各拍一张真实 HOME 快照（存在性 + mtime），两张必须逐字节一致才输出 `PASS[dsh-isolation]`，否则 `FAIL`。
+各拍一张**递归**快照（每个后代条目的路径 + 纳秒 mtime + size + inode，见 `lib/home-snapshot.mjs`），
+两张必须逐字节一致才输出 `PASS[dsh-isolation]`，否则 `FAIL` 并打印 diff。
+
+覆盖边界（写清是因为它决定这条 PASS 能说明什么）：
+
+- 快照对象：`$HOME/.dsh`、`$HOME/.agents`、调用方自己的 `$DSH_HOME`（含 `cordis.patch.yml`）、`$DSH_AGENTS_HOME`；
+- 因为递归，**深层新增**（如 `~/.dsh/profiles/smoke/planted.json`）和**改写已存在文件**（如 `~/.dsh/cordis.patch.yml`）
+  都会被抓到——这两条反例由 `selftest-guard.sh` 第 14 组现场验证；
+- 跳过 `sessions` / `cache` / `logs` / `runtime` / `tmp`：那是并发会话自己的运行目录，会自然变化，不算我们写的；
+- 不覆盖的：符号链接指向的树外内容、以及 `$HOME` 之外的非 dsh 配置路径。
 
 用 `DSH_AGENTS_HOME` 而不是"假 HOME"：假 HOME 会把 corepack 的 pnpm 缓存路径也挪走（`$HOME/.cache/node/corepack`），
 换目录后 pnpm 得重新下载，冒烟就不再只测这件事。`DSH_AGENTS_HOME` 是 dsh 自己认的用户级根覆盖，隔离效果相同、副作用更小。
@@ -108,19 +117,29 @@ dsh 的状态全部落在 `SMOKE_ROOT` 内，三个环境变量的值由脚本�
 
 ### 删除护栏（脚本会 `rm -rf` SMOKE_ROOT，所以它必须可证）
 
-1. **先规范化再判**：`SMOKE_ROOT` 先过 `lib/resolve-path.mjs`（解析符号链接、`..`、尾斜杠、`.`），
-   之后所有判定与删除都只用这个规范化字符串。
-2. **白名单，不是黑名单**：默认根必须在 `<repo>/..` 之下；显式 `--root` 也必须在那个前缀下，
-   或者该目录里存在我们自己的 `.smoke-root` 标记文件（用 `--init-root` 认领，且只认领空目录/已有标记的目录）。
-   额外挡三类包含关系：仓库自身、仓库的祖先、仓库内部的路径——删除它们等于删掉交付物本体。
-3. **每个删除目标过同一个函数**：`--clean` 的删除、每次运行开头的清空、两个夹具目录、
+1. **先规范化再判**：`SMOKE_ROOT` 先过 `lib/resolve-path.mjs`——按段解析，中间段的符号链接会被解析、
+   悬空目标也解析、链接后的 `..` 按 POSIX 顺序处理；之后所有判定与删除都只用这个规范化字符串。
+2. **三层判据**（`lib/guard.sh`，run.sh 与 selftest 共用同一份）：
+   - A 基本形状：绝对路径、不是 `/`、不是 `<repo>/..` 本身、不是仓库根、不是仓库根的祖先、不落在仓库内；
+     `ALLOWED_PARENT` 解析不出来时 **fail-closed**（不是"放行一切"）；
+   - B **与位置无关的内容判据**：目录里含 `.git`（别人的 worktree / clone），或非空又没有 `.smoke-root` 标记，
+     一律拒绝。这一条挡的是「兄弟目录里的别的卡 worktree」——位置白名单单独挡不住它，因为本仓所有 worktree 都是兄弟；
+   - C 位置白名单：落在 `<repo>/..` 之下；或用 `.smoke-root` 标记认领（`--init-root` 只认领仓外的空目录/已有标记的目录，
+     且拒绝在真实 `$HOME` / `$DSH_HOME` / `$DSH_AGENTS_HOME` 里认领）。
+3. **每个删除目标过同一个函数**：`--clean` 的删除、每次运行开头的清空、两个夹具目录，
    以及 `--expect-skill` 拼出来的技能目录，都走 `safe_rm_rf` → `guard_deletable`；
-   写入目标（夹具新建）走同一个闸口，`--expect-skill ../../x` 这类穿越在写入前就被拒。
-4. `--check-root` 只做第 1、2 步并打印结论，不建目录、不删目录，供快速核对与自测使用。
+   写入目标（夹具新建）走同一个闸口，越界在写入前就被拒。
+4. `--check-root` 只做判定并打印结论，**不建目录、不删目录**（`--init-root` 的创建动作在 check 之后才执行）。
+5. `--expect-skill` 按宿主同款 kebab-case 文法校验（`^[a-z0-9]+(-[a-z0-9]+)*$`），`..` 这类值在参数阶段就被拒。
 
 ```bash
-bash tests/smoke/selftest-guard.sh    # 7 个已知绕过值：修复前「进删除」 vs 修复后「拒绝 + 原因」逐条对照
+bash tests/smoke/selftest-guard.sh    # 14 组判定：绕过值逐条「旧实现进删除 / 现实现拒绝+原因」，
+                                      # 拒绝后夹具文件完好性、--check-root 不创建目录、
+                                      # ALLOWED_PARENT 为空的 fail-closed、隔离快照能抓深层改动
 ```
+
+自测不写任何固定绝对路径、也不删别人的东西：夹具都在 `mktemp -d` 出来的临时目录里
+（优先 `$RUNNER_TEMP`，其次 `$TMPDIR`，最后 `/tmp`），退出时只删自己建的那几个。
 
 `SMOKE_ROOT` 默认 `<repo>/../.smoke/github-skill`（仓库外，`git status` 看不见），可 `--root` 或 `SMOKE_ROOT=` 覆盖；
 仓库外的目录首次使用需要 `--init-root` 认领一次。跑完默认保留（留作证据），加 `--clean` 删除。
