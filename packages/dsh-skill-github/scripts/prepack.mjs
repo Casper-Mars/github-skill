@@ -64,6 +64,9 @@ if (!existsSync(path.join(LIB_DIR, 'index.js'))) fail('编译后没有 lib/index
 rmSync(GENERATED_SKILLS, { recursive: true, force: true })
 cpSync(SOURCE_SKILLS, GENERATED_SKILLS, { recursive: true })
 
+// TEMP-PROBE（红侧证据，随即 revert）：故意少拷一个目录，验证 CI 的 L2-6 能真红。
+rmSync(path.join(GENERATED_SKILLS, 'github', 'assets'), { recursive: true, force: true })
+
 process.stdout.write(
   'prepack OK: lib/index.js + skills/ 已生成（源 ' + SOURCE_SKILLS + ' → ' + GENERATED_SKILLS + '）\n',
 )
