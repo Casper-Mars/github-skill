@@ -66,7 +66,15 @@ if (expect === 'absent') {
     die(skill + ' 仍在技能目录里：source=' + match.source + ' path=' + match.path + '（目录共 ' +
       entries.length + ' 项：' + listing + '）')
   }
-  process.stdout.write(skill + ' 不在技能目录里（目录共 ' + entries.length + ' 项：' + listing + '）\n')
+  // 「目录里没有」只有在观测完整时才算技能真的消失：provider 的 list() 抛错会让 registry 返回
+  // 不完整观测（complete=false），此时空目录既可能是"技能没了"也可能是"根根本没读到"。
+  // 这是全套唯一的负向断言，必须是强断言。
+  if (payload.complete !== true) {
+    die(skill + ' 的缺席不可信：探针观测不完整（complete=' + String(payload.complete) +
+      '），空目录不能证明技能已消失（目录共 ' + entries.length + ' 项：' + listing + '）')
+  }
+  process.stdout.write(skill + ' 不在技能目录里（目录共 ' + entries.length + ' 项：' + listing +
+    '，观测完整 complete=true）\n')
   process.exit(0)
 }
 
