@@ -76,8 +76,8 @@ guard_is_real_dir() { # candidate 是否落在真实目录树（HOME / dsh 根 /
   guard_path_contains "$resolved" "$candidate"
 }
 
-# --init-root 的认领范围：只允许 $PWD / $TMPDIR / $RUNNER_TEMP 之下，系统目录前缀一律拒。
-guard_init_root_ok() { # <normalized candidate>
+# 系统目录前缀：认领一律拒（与 $PWD/$TMPDIR/$RUNNER_TEMP 是否覆盖无关）。
+guard_system_prefix_ok() { # <normalized candidate>
   local candidate=$1
   local prefix
   for prefix in /etc /usr /bin /sbin /var /opt /root /home /proc /sys /dev /boot /lib /lib64; do
@@ -86,6 +86,12 @@ guard_init_root_ok() { # <normalized candidate>
       return 1
     fi
   done
+  return 0
+}
+
+# 认领位置白名单：只允许 $PWD / $TMPDIR / $RUNNER_TEMP 之下。
+guard_claim_location_ok() { # <normalized candidate>
+  local candidate=$1
   local base resolved allowed=0
   for base in "$PWD" "${TMPDIR:-}" "${RUNNER_TEMP:-}"; do
     [ -n "$base" ] || continue
@@ -166,7 +172,25 @@ guard_smoke_root_ok() { # <normalized>；0 = 允许当 SMOKE_ROOT（也就是允
     fi
   fi
 
-  # --- C 位置白名单 -------------------------------------------------------
+  # --- C 位置白名单 / 认领 -----------------------------------------------
+  # 认领（--init-root）的额外限制**先判**，且不受"是否落在白名单前缀下"影响：
+  # 否则 HOME 恰好也在白名单前缀里时（例如 clone 在 /tmp、HOME 也在 /tmp），
+  # 真实目录保护会被"位置放行"提前短路掉。
+  if [ "$INIT_ROOT" -eq 1 ]; then
+    local real
+    for real in "$HOME" "$PARENT_DSH_HOME" "$PARENT_AGENTS_HOME"; do
+      if guard_is_real_dir "$real" "$candidate"; then
+        guard_reject "--init-root 拒绝在真实目录 $real 里认领（那是本机 harness 的配置树）"
+        return 1
+      fi
+    done
+    guard_system_prefix_ok "$candidate" || return 1
+    if guard_path_contains "$ALLOWED_PARENT" "$candidate"; then
+      return 0
+    fi
+    guard_claim_location_ok "$candidate" || return 1
+    return 0
+  fi
   if guard_path_contains "$ALLOWED_PARENT" "$candidate"; then
     return 0
   fi
@@ -177,20 +201,8 @@ guard_smoke_root_ok() { # <normalized>；0 = 允许当 SMOKE_ROOT（也就是允
   if guard_marker_ok "$candidate"; then
     return 0
   fi
-  if [ "$INIT_ROOT" -ne 1 ]; then
-    guard_reject "显式 --root 只允许落在 $ALLOWED_PARENT/ 之下，或目录内含合法 $MARKER_NAME 标记；$candidate 都没有（想认领空目录就加 --init-root）"
-    return 1
-  fi
-  # --init-root 也不许把标记写进真实 HOME / 真实 dsh 根 / 真实 agents 根
-  local real
-  for real in "$HOME" "$PARENT_DSH_HOME" "$PARENT_AGENTS_HOME"; do
-    if guard_is_real_dir "$real" "$candidate"; then
-      guard_reject "--init-root 拒绝在真实目录 $real 里认领（那是本机 harness 的配置树）"
-      return 1
-    fi
-  done
-  guard_init_root_ok "$candidate" || return 1
-  return 0
+  guard_reject "显式 --root 只允许落在 $ALLOWED_PARENT/ 之下，或目录内含合法 $MARKER_NAME 标记；$candidate 都没有（想认领空目录就加 --init-root）"
+  return 1
 }
 
 guard_deletable() { # <path>；0 = 可以删，规范化结果在 LAST_GUARDED_PATH
