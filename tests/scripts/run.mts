@@ -175,7 +175,15 @@ function readArgvLog(logPath: string): string[][] {
     .map((record) => record.split(FIELD_SEP))
 }
 
-function runScript(scenario: Scenario, ctx: RunContext, poison?: Record<string, string>): { run: ScriptRun; argv: string[][] } {
+type SetupResult = { run: ScriptRun; argv: string[][]; setup: string | null }
+
+// runner 自己的外部命令（git init / git remote add）也必须用清理后的 env：
+// 否则父进程的 GIT_DIR / GIT_WORK_TREE 会把 fixture 建到临时目录之外（会把仓库写进别人的 .git）
+function runnerEnv(ctx: RunContext): Record<string, string> {
+  return baseEnv(ctx.homeDir)
+}
+
+function runScript(scenario: Scenario, ctx: RunContext, poison?: Record<string, string>): SetupResult {
   const dir = path.join(ctx.root, 'scenarios', scenario.id)
   mkdirSync(dir, { recursive: true })
   const responsesDir = path.join(dir, 'responses')
@@ -195,11 +203,24 @@ function runScript(scenario: Scenario, ctx: RunContext, poison?: Record<string, 
     writeResponse(responsesDir, 'api-graphql', scenario.graphql);
   }
 
+  // 每次重建：同一场景会被跑两次（矩阵 + 自检），残留的 .git 会让 remote add 失败
   const cwd = path.join(dir, 'cwd')
+  rmSync(cwd, { recursive: true, force: true })
   mkdirSync(cwd, { recursive: true })
+  let setup: string | null = null
   if (scenario.cwd === 'git-repo') {
-    spawnSync('git', ['init', '-q'], { cwd, encoding: 'utf8' });
-    spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/demo.git'], { cwd, encoding: 'utf8' });
+    const gitEnv = runnerEnv(ctx)
+    const init = spawnSync('git', ['init', '-q'], { cwd, env: gitEnv, encoding: 'utf8' })
+    const remote = spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/demo.git'], {
+      cwd,
+      env: gitEnv,
+      encoding: 'utf8',
+    })
+    if (init.status !== 0 || remote.status !== 0) {
+      setup = 'fixture 构造失败：git init/remote add 退出码 ' + String(init.status) + '/' + String(remote.status) + '（' + excerpt((init.stderr ?? '') + (remote.stderr ?? '')) + '）';
+    } else if (!existsSync(path.join(cwd, '.git'))) {
+      setup = 'fixture 构造失败：git init 之后 ' + cwd + ' 下没有 .git（git 调用没写进自己的临时目录）'
+    }
   }
 
   const env = baseEnv(ctx.homeDir, poison)
@@ -223,6 +244,7 @@ function runScript(scenario: Scenario, ctx: RunContext, poison?: Record<string, 
       timedOut: res.error !== undefined && (res.error as NodeJS.ErrnoException).code === 'ETIMEDOUT',
     },
     argv: readArgvLog(argvLog),
+    setup,
   };
 }
 // ---------------------------------------------------------------------------
@@ -312,7 +334,9 @@ const CLASSIFIER_CASES: Array<{ argv: string[]; ok: boolean; why: string }> = [
 // ---------------------------------------------------------------------------
 
 type Finding = { file: string; line: number; code: string; message: string; symbol: string }
-type AllowEntry = { code: string; symbol: string; reason: string }
+// 豁免按「码 + 符号 + 行号」登记：只认这个位置的这个符号，
+// 同名符号在别处重现（比如库里又写一个 stage=...）不会被这份清单静默放过
+type AllowEntry = { code: string; symbol: string; line: number; reason: string }
 
 function findShellcheck(): string | null {
   const res = spawnSync('bash', ['-c', 'command -v shellcheck'], { encoding: 'utf8', env: process.env })
@@ -376,14 +400,18 @@ function symbolOf(code: string, message: string, source: string[], line: number)
 function loadAllowlist(): AllowEntry[] {
   if (!existsSync(LIB_ALLOWLIST_PATH)) return []
   const entries: AllowEntry[] = []
-  for (const raw of readFileSync(LIB_ALLOWLIST_PATH, 'utf8').split('\n')) {
-    const line = raw.trim()
-    if (line === '' || line.startsWith('#')) continue
-    const parts = line.split(/\s+/);
-    if (parts.length < 2) continue
-    entries.push({ code: parts[0], symbol: parts[1], reason: parts.slice(2).join(' ') });
-  }
-  return entries;
+  const source = readFileSync(LIB_ALLOWLIST_PATH, 'utf8').split('\n')
+  source.forEach((raw, index) => {
+    const text = raw.trim()
+    if (text === '' || text.startsWith('#')) return
+    const parts = text.split(/\s+/)
+    if (parts.length < 3) {
+      entries.push({ code: parts[0] ?? '', symbol: parts[1] ?? '', line: -1, reason: '清单第 ' + String(index + 1) + ' 行格式不对（应为 码 符号 行号 原因）' })
+      return
+    }
+    entries.push({ code: parts[0], symbol: parts[1], line: Number(parts[2]), reason: parts.slice(3).join(' ') })
+  })
+  return entries
 }
 
 type StepResult = { infos: string[]; failures: Array<{ unit: string; line: string }> };
@@ -413,12 +441,14 @@ function runShellcheckStep(bin: string | null): StepResult {
   // b) _lib.sh 独立输入：只有登记项不判红（这样库里的静态缺陷真的能让套件红）
   const allowlist = loadAllowlist();
   const libFindings = shellcheckFindings(bin, LIB_PATH);
-  const used = new Set<string>();
+  const used = new Set<number>();
   for (const finding of libFindings) {
-    const key = finding.code + '|' + finding.symbol;
-    if (allowlist.some((entry) => entry.code + '|' + entry.symbol === key)) {
-      used.add(key);
-      continue;
+    const matched = allowlist.findIndex(
+      (entry) => entry.code === finding.code && entry.symbol === finding.symbol && entry.line === finding.line,
+    )
+    if (matched !== -1) {
+      used.add(matched)
+      continue
     }
     failures.push({
       unit: 'shellcheck-lib',
@@ -432,15 +462,18 @@ function runShellcheckStep(bin: string | null): StepResult {
         '）；确认不是误报就修，属误报则登记进 skills/github/scripts/.shellcheck-allowlist',
     });
   }
-  // 豁免清单不许腐烂：登记项必须仍然命中
-  for (const entry of allowlist) {
-    if (used.has(entry.code + '|' + entry.symbol)) continue;
+  // 豁免清单不许腐烂：每条登记必须仍然精确命中（码 + 符号 + 行号）
+  allowlist.forEach((entry, index) => {
+    if (used.has(index)) return
     failures.push({
       unit: 'selfcheck-allowlist',
-      line: 'L3 selfcheck-allowlist skills/github/scripts/.shellcheck-allowlist: 登记的豁免 ' + entry.code + ' ' + entry.symbol + ' 已经不再命中（库改了？）→ 删掉这条登记',
-    });
-  }
-  infos.push('L3 shellcheck-lib 未登记问题 ' + String(libFindings.length - used.size) + ' 条；豁免命中 ' + String(used.size) + '/' + String(allowlist.length) + ' 条');
+      line:
+        'L3 selfcheck-allowlist skills/github/scripts/.shellcheck-allowlist: 登记的豁免 ' +
+        entry.code + ' ' + entry.symbol + ' :' + String(entry.line) +
+        ' 已经不再精确命中（库改了或清单格式不对？）→ 按新位置更新或删掉这条登记',
+    })
+  })
+  infos.push('L3 shellcheck-lib 未登记问题 ' + String(libFindings.length - used.size) + ' 条；豁免命中 ' + String(used.size) + '/' + String(allowlist.length) + ' 条（键 = 码 + 符号 + 行号）')
 
   // c) 测试替身自身也要过同一口径
   const stubRun = spawnSync(bin, ['--severity=warning', STUB_GH], { encoding: 'utf8' });
@@ -455,8 +488,10 @@ function runShellcheckStep(bin: string | null): StepResult {
 // L3-2..L3-6 场景断言
 // ---------------------------------------------------------------------------
 
-function assertScenario(scenario: Scenario, run: ScriptRun, argv: string[][]): string[] {
+function assertScenario(scenario: Scenario, run: ScriptRun, argv: string[][], setup: string | null): string[] {
   const failures: string[] = []
+  // fixture 没造出来是测试基础设施的问题，不能伪装成脚本行为差异
+  if (setup !== null) failures.push('L3 ' + scenario.id + ' ' + scenario.script + ': ' + setup)
   const fail = (fact: string, detail = ''): void => {
     const tail = detail === '' ? '' : '; ' + detail
     failures.push('L3 ' + scenario.id + ' ' + scenario.script + ': ' + fact + tail)
@@ -667,6 +702,49 @@ function selfCheckEnvIsolation(ctx: RunContext, report: FailureSink): void {
   );
 }
 
+// runner 自己的 git 调用是否也隔离了父进程的 GIT_*：把 process.env 真的污染一次，
+// 然后跑「git 仓库 cwd」场景，要求 (a) 场景仍然成功 (b) 临时目录之外不出现任何新文件。
+function selfCheckGitEnvIsolation(ctx: RunContext, report: FailureSink): void {
+  const scenario = SCENARIOS.find((item) => item.id === 'repo-context-ok-git')
+  if (scenario === undefined) {
+    report('selfcheck-git-env-isolation', 'L3 selfcheck-git-env-isolation run.mts: 找不到用于隔离自检的场景 repo-context-ok-git')
+    return
+  }
+  const external = path.join(ctx.root, 'external-git')
+  rmSync(external, { recursive: true, force: true })
+  mkdirSync(external, { recursive: true })
+  const savedDir = process.env.GIT_DIR
+  const savedTree = process.env.GIT_WORK_TREE
+  process.env.GIT_DIR = path.join(external, 'poisoned.git')
+  process.env.GIT_WORK_TREE = external
+  let status = -1
+  try {
+    const result = runScript(scenario, ctx)
+    status = result.run.status ?? -1
+    if (result.setup !== null) {
+      report('selfcheck-git-env-isolation', 'L3 selfcheck-git-env-isolation run.mts: 父进程带 GIT_DIR/GIT_WORK_TREE 时 fixture 构造失败（' + result.setup + '）')
+    } else if (status !== 0) {
+      report(
+        'selfcheck-git-env-isolation',
+        'L3 selfcheck-git-env-isolation run.mts: 父进程带 GIT_DIR/GIT_WORK_TREE 时 repo-context-ok-git 退出码 ' + String(status) + '（runner 自己的 git 调用没隔离 env）',
+      )
+    }
+  } finally {
+    if (savedDir === undefined) delete process.env.GIT_DIR
+    else process.env.GIT_DIR = savedDir
+    if (savedTree === undefined) delete process.env.GIT_WORK_TREE
+    else process.env.GIT_WORK_TREE = savedTree
+  }
+  const leaked = readdirSync(external)
+  if (leaked.length > 0) {
+    report(
+      'selfcheck-git-env-isolation',
+      'L3 selfcheck-git-env-isolation run.mts: 父进程带 GIT_DIR/GIT_WORK_TREE 时临时目录之外出现了新文件（' + leaked.join(', ') + '）→ runner 的 git 调用没走清理后的 env',
+    )
+  }
+  rmSync(external, { recursive: true, force: true })
+}
+
 // ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
@@ -739,6 +817,7 @@ function main(): void {
   selfCheckShellcheckPin(bin, report)
   selfCheckClassifier(report)
   selfCheckEnvIsolation(ctx, report)
+  selfCheckGitEnvIsolation(ctx, report)
 
   // 2) L3-1 静态检查（永远跑，不存在跳过开关）
   const step = runShellcheckStep(bin)
@@ -748,8 +827,8 @@ function main(): void {
   // 3) 场景矩阵
   const dumpLines: string[] = []
   for (const scenario of selected) {
-    const { run, argv } = runScript(scenario, ctx)
-    const scenarioFailures = assertScenario(scenario, run, argv)
+    const { run, argv, setup } = runScript(scenario, ctx)
+    const scenarioFailures = assertScenario(scenario, run, argv, setup)
     for (const line of scenarioFailures) report(scenario.id, line)
     dumpLines.push(JSON.stringify({ id: scenario.id, exit: run.status, stdout: run.stdout }))
   }
@@ -759,7 +838,7 @@ function main(): void {
   // 4) 报告
   const codes = [...new Set(selected.map((scenario) => scenario.expect.exit))].sort((left, right) => left - right)
   process.stdout.write(
-    'L3 场景矩阵：' + String(selected.length) + ' scenario(s)；覆盖退出码 ' + codes.join(',') + '；自检 5 项\n',
+    'L3 场景矩阵：' + String(selected.length) + ' scenario(s)；覆盖退出码 ' + codes.join(',') + '；自检 6 项\n',
   )
   if (failures.length === 0) {
     process.stdout.write('L3 OK ' + String(selected.length) + ' scenarios\n')
