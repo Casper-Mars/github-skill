@@ -40,6 +40,8 @@ jobs:
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+          echo "--- step summary content ---"
+          cat "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
   l2-manifest-parity:
