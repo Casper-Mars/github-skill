@@ -1,595 +1,88 @@
 #!/usr/bin/env node
 /**
- * L3 脚本测试（tests/scripts/run.mts）
+ * L3 脚本测试 runner（tests/scripts/run.mts）
  *
  * 判据：《github-skill 多宿主适配技术方案 v1.0》§8「L3 脚本测试」L3-1..L3-6 与 §5.1「脚本 CLI 契约」。
- * 被测对象：skills/github/scripts/ 下四条只读入口脚本
- *           （preflight.sh / repo-context.sh / pr-context.sh / review-threads.sh）。
+ * 场景数据在 tests/scripts/scenarios.mts；这里只放机制：环境隔离、stub 驱动、断言、自检、报告。
  *
- * 覆盖：
- *   L3-1 静态检查：shellcheck --severity=warning 四条入口脚本（-x 跟随 _lib.sh）。
- *        _lib.sh 是内部库，不作为独立输入（独立分析会把「只在调用方使用」的变量误报成未使用），
- *        这条口径与 §5.1「四条脚本构成唯一确定性接口」一致；缺口见 PR「未覆盖项」。
- *   L3-2 场景矩阵：8 个退出码 0 / 4 / 10 / 11 / 12 / 20 / 21 / 30 逐码有场景；跑不起来就是失败，不 skip。
- *   L3-3 输出形状：退出码精确相等；stdout 单行且可 JSON.parse；schema_version === 1；
- *        ok 与退出码一致；error.code 与码表对应；契约要求的 payload 键存在。
- *   L3-4 限流语义：退出码 30 必带 rate_limit.reset_at 且为合法 ISO8601，失败时打印 stdout 前 200 字节。
- *   L3-5 不泄密：stderr（与 stdout）命中 ghp_ / github_pat_ / authorization: / Bearer 任一模即失败。
- *   L3-6 只读边界：stub gh 记录全部 argv，按「子命令 + 端点 + 文档体」判定只读，出现写路径即失败。
- *        GraphQL 实际走 HTTP POST，只读与否看查询文档体（含 mutation 才算写），不看 argv 字面。
+ * L3-1 静态检查范围（不是「不分析」）：
+ *   a) 四条入口脚本：shellcheck -x --severity=warning，必须零输出；
+ *   b) _lib.sh 作为独立输入：shellcheck -f json --severity=warning，除
+ *      skills/github/scripts/.shellcheck-allowlist 里逐条登记的（码 + 符号）之外一律判红；
+ *      登记项一旦不再命中也会红（防豁免清单腐烂）；
+ *   c) tests/scripts/stub/gh 同一口径。
  *
- * 无网络依赖、无真实凭据：gh 由 tests/scripts/stub/gh 替身接管，只回放 fixtures/ 里的静态响应；
- * 测试不读写任何系统路径，也不调用真实 gh（PATH 前置 stub；「gh 缺失」场景用剔除 gh 的符号链接农场）。
+ * 自检（每条都是「测试自身的测试」，不是场景）：
+ *   selfcheck-matrix        场景表 = 契约矩阵（脚本 × 码）+ 场景条数常量；删场景/码错标即红
+ *   selfcheck-classifier    L3-6 只读分类器的正例与反例（改恒真即红）
+ *   selfcheck-shellcheck-pin 本地 shellcheck 版本必须等于 pin（判据不随版本漂移）
+ *   selfcheck-env-isolation  父进程注入 GIT_DIR / GIT_WORK_TREE / HOME 后场景结果不得改变
+ *   stub-guard              PATH 上的 gh 必须解析到替身（否则拒绝跑，防止打真网络）
  *
  * 用法：
- *   node tests/scripts/run.mts           跑全部（L3-1 + 场景矩阵）
- *   node tests/scripts/run.mts --list    只列场景（id / 脚本 / 期望退出码），给覆盖度自检用
- *   node tests/scripts/run.mts --only=30 只跑 id 里含 "30" 的场景（本地排障用；L3-1 静态检查照常跑，
- *                                        不存在「跳过某一项」的开关）
- *   node tests/scripts/run.mts --dump=x.jsonl  额外把每场景的 {id, exit, stdout} 落成 JSONL
- *                                        （改脚本前后做行为等价比对用：两份 dump 必须逐字节相同）
+ *   node tests/scripts/run.mts                  全量（自检 + L3-1 + 场景矩阵）
+ *   node tests/scripts/run.mts --list           只列场景（id / 脚本 / 期望退出码）
+ *   node tests/scripts/run.mts --only=<子串>    只跑匹配的场景（自检与 L3-1 照常跑，没有跳过开关）
+ *   node tests/scripts/run.mts --dump=<file>    额外落每场景 {id, exit, stdout}（改脚本前后等价比对）
+ *   node tests/scripts/run.mts --print-shellcheck-pin  CI 读取 shellcheck pin（单一真源）
  *
- * 全绿末行：L3 OK <n> scenarios
- * 失败末行：L3 FAILED <n> scenario(s)
+ * 全绿末行：L3 OK <n> scenarios；失败末行：L3 FAILED <n> scenario(s)
  * 失败行：  L3 <scenario-id> <script>: expected exit=<n> actual=<m>; stdout[:200]=<...>
  */
 
 import { spawnSync } from 'node:child_process'
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-
-const TEST_DIR = path.dirname(fileURLToPath(import.meta.url))
-const REPO_ROOT = path.resolve(TEST_DIR, '..', '..')
-const SKILL_SCRIPTS_DIR = path.join(REPO_ROOT, 'skills', 'github', 'scripts')
-const STUB_DIR = path.join(TEST_DIR, 'stub')
-const STUB_GH = path.join(STUB_DIR, 'gh')
-const FIXTURES_DIR = path.join(TEST_DIR, 'fixtures')
-
-// §5.1 四条入口脚本；L3-1 的检查范围就是它们。
-const ENTRY_SCRIPTS = ['preflight.sh', 'repo-context.sh', 'pr-context.sh', 'review-threads.sh']
-
-// §5.1 退出码表（闭合 7 个契约码 + 0；1 是脚本缺陷，CI 遇到即失败）
-const CONTRACT_CODES = [0, 4, 10, 11, 12, 20, 21, 30]
-const CODE_ERROR: Record<number, string | null> = {
-  0: null,
-  4: 'usage',
-  10: 'dep_missing',
-  11: 'unauth',
-  12: 'scope_missing',
-  20: 'repo_unreachable',
-  21: 'not_found',
-  30: 'rate_limited',
-}
-
-// §8 L3-5 泄密特征（stderr 为主，stdout 一并扫：契约要求 stdout 恒为封套，出现这些字样必是泄漏）
-const SECRET_PATTERNS = [
-  { needle: 'ghp_', label: 'GitHub 经典 token 前缀 ghp_' },
-  { needle: 'github_pat_', label: 'GitHub 细粒度 token 前缀 github_pat_' },
-  { needle: 'authorization:', label: 'authorization 头（小写）' },
-  { needle: 'authorization: ', label: 'authorization 头（小写带空格）' },
-  { needle: 'Bearer ', label: 'Bearer 认证头' },
-]
-const SECRET_REGEXES = [{ re: /authorization\s*:/i, label: 'authorization 头' }, { re: /bearer\s+/i, label: 'Bearer 认证头' }]
-
-const ISO8601_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/
-
-type PathMode = 'stub' | 'no-gh' | 'no-jq'
-type CwdMode = 'plain' | 'git-repo'
-type Resp = { body: string; stderr?: string; code?: number }
-type Check = { label: string; test: (payload: Record<string, any>) => string | null }
-type Scenario = {
-  id: string
-  script: string
-  args?: string[]
-  env?: Record<string, string>
-  pathMode?: PathMode
-  cwd?: CwdMode
-  auth?: Resp
-  rest?: Resp
-  graphql?: Resp | Resp[]
-  expect: { exit: number; keys?: string[]; checks?: Check[] }
-}
-
-const fixture = (name: string): string => readFileSync(path.join(FIXTURES_DIR, name), 'utf8')
-
-const GH_VERSION: Resp = {
-  body: 'gh version 2.62.0 (2025-11-01)\nhttps://github.com/cli/cli/releases/tag/v2.62.0\n',
-}
-// 已登录且 scope 齐（repo + read:org）
-const AUTH_OK: Resp = {
-  body:
-    'github.com\n' +
-    '  ✓ Logged in to github.com account stub-user (keyring)\n' +
-    '  - Active account: true\n' +
-    '  - Git operations protocol: https\n' +
-    "  - Token scopes: 'repo', 'read:org'\n",
-}
-// 未登录
-const AUTH_NONE: Resp = {
-  body: '',
-  stderr: 'You are not logged into any GitHub hosts. Run gh auth login to authenticate.\n',
-  code: 1,
-}
-// 已登录但缺 repo scope
-const AUTH_SCOPE_MISSING: Resp = {
-  body:
-    'github.com\n' +
-    '  ✓ Logged in to github.com account stub-user (keyring)\n' +
-    '  - Active account: true\n' +
-    "  - Token scopes: 'read:org'\n",
-}
-
-const REPO_REST_OK: Resp = { body: fixture('rest-repo-200') }
-const REPO_GQL_OK: Resp = { body: fixture('graphql-repo-200') }
-const PR_GQL_OK: Resp = { body: fixture('graphql-pr-200') }
-const THREADS_PAGES: Resp[] = [
-  { body: fixture('graphql-threads-page1') },
-  { body: fixture('graphql-threads-page2') },
-]
-
-const hasKey = (dotted: string): Check => ({
-  label: '必需键 ' + dotted,
-  test: (payload) => (getPath(payload, dotted) === undefined ? '契约要求的 payload 键缺失：' + dotted : null),
-})
-
-const eq = (dotted: string, want: unknown): Check => ({
-  label: dotted + ' === ' + JSON.stringify(want),
-  test: (payload) => {
-    const got = getPath(payload, dotted)
-    return got === want ? null : dotted + ' expected=' + JSON.stringify(want) + ' actual=' + JSON.stringify(got)
-  },
-})
-
-const scenarios: Scenario[] = [
-  // ---------------- preflight：0 / 10 / 11 / 12 ----------------
-  {
-    id: 'preflight-ok',
-    script: 'preflight.sh',
-    auth: AUTH_OK,
-    expect: {
-      exit: 0,
-      keys: [
-        'deps.gh.present',
-        'deps.gh.version',
-        'deps.gh.authenticated',
-        'deps.gh.scopes',
-        'deps.git.present',
-        'deps.git.version',
-        'deps.jq.present',
-        'host.name',
-        'host.source',
-        'ready',
-      ],
-      checks: [eq('ready', true), eq('ok', true), eq('deps.gh.authenticated', true), eq('host.name', 'github.com')],
-    },
-  },
-  {
-    id: 'preflight-dep-gh',
-    script: 'preflight.sh',
-    pathMode: 'no-gh',
-    expect: {
-      exit: 10,
-      checks: [eq('error.code', 'dep_missing'), eq('error.detail.dep', 'gh')],
-    },
-  },
-  {
-    id: 'preflight-dep-jq',
-    script: 'preflight.sh',
-    pathMode: 'no-jq',
-    auth: AUTH_OK,
-    expect: {
-      exit: 10,
-      checks: [eq('error.code', 'dep_missing'), eq('error.detail.dep', 'jq')],
-    },
-  },
-  {
-    id: 'preflight-unauth',
-    script: 'preflight.sh',
-    auth: AUTH_NONE,
-    expect: { exit: 11, checks: [eq('error.code', 'unauth')] },
-  },
-  {
-    id: 'preflight-scope-missing',
-    script: 'preflight.sh',
-    auth: AUTH_SCOPE_MISSING,
-    expect: {
-      exit: 12,
-      checks: [
-        eq('error.code', 'scope_missing'),
-        {
-          label: 'detail.missing_scopes 含 repo',
-          test: (payload) => {
-            const missing = getPath(payload, 'error.detail.missing_scopes')
-            if (!Array.isArray(missing)) return 'error.detail.missing_scopes 不是数组：' + JSON.stringify(missing)
-            return missing.includes('repo') ? null : 'error.detail.missing_scopes 缺 repo：' + JSON.stringify(missing)
-          },
-        },
-      ],
-    },
-  },
-
-  // ---------------- repo-context：0 / 4 / 10 / 20 / 30 ----------------
-  {
-    id: 'repo-context-ok-flag',
-    script: 'repo-context.sh',
-    args: ['--repo', 'acme/demo'],
-    cwd: 'plain',
-    rest: REPO_REST_OK,
-    graphql: REPO_GQL_OK,
-    expect: {
-      exit: 0,
-      keys: [
-        'repo',
-        'repo_source',
-        'default_branch',
-        'visibility',
-        'permissions.admin',
-        'permissions.maintain',
-        'permissions.push',
-        'permissions.triage',
-        'permissions.pull',
-        'is_fork',
-        'labels',
-        'counts.open_prs',
-        'counts.open_issues',
-      ],
-      checks: [
-        eq('repo', 'acme/demo'),
-        eq('repo_source', 'flag'),
-        eq('default_branch', 'main'),
-        eq('visibility', 'public'),
-        eq('is_fork', false),
-        eq('permissions.pull', true),
-        eq('permissions.admin', false),
-        eq('counts.open_prs', 3),
-        eq('counts.open_issues', 5),
-        {
-          label: 'labels 形状 {name,description}',
-          test: (payload) => {
-            const labels = getPath(payload, 'labels')
-            if (!Array.isArray(labels) || labels.length !== 2) return 'labels expected=2 项 actual=' + JSON.stringify(labels)
-            const first = labels[0] as Record<string, unknown>
-            if (first.name !== 'bug' || first.description !== 'Something is broken') return 'labels[0] 字段不符：' + JSON.stringify(first)
-            return null
-          },
-        },
-      ],
-    },
-  },
-  {
-    id: 'repo-context-ok-env',
-    script: 'repo-context.sh',
-    cwd: 'plain',
-    env: { GHSKILL_REPO: 'acme/demo' },
-    rest: REPO_REST_OK,
-    graphql: REPO_GQL_OK,
-    expect: { exit: 0, keys: ['repo', 'repo_source'], checks: [eq('repo', 'acme/demo'), eq('repo_source', 'env')] },
-  },
-  {
-    id: 'repo-context-ok-git',
-    script: 'repo-context.sh',
-    cwd: 'git-repo',
-    rest: REPO_REST_OK,
-    graphql: REPO_GQL_OK,
-    expect: { exit: 0, keys: ['repo', 'repo_source'], checks: [eq('repo', 'acme/demo'), eq('repo_source', 'git')] },
-  },
-  {
-    id: 'repo-context-usage-no-repo',
-    script: 'repo-context.sh',
-    cwd: 'plain',
-    expect: { exit: 4, checks: [eq('error.code', 'usage')] },
-  },
-  {
-    id: 'repo-context-usage-bad-repo',
-    script: 'repo-context.sh',
-    args: ['--repo', 'acme'],
-    cwd: 'plain',
-    expect: { exit: 4, checks: [eq('error.code', 'usage')] },
-  },
-  {
-    id: 'repo-context-usage-unknown-flag',
-    script: 'repo-context.sh',
-    args: ['--wat'],
-    cwd: 'plain',
-    expect: { exit: 4, checks: [eq('error.code', 'usage')] },
-  },
-  {
-    id: 'repo-context-dep-gh',
-    script: 'repo-context.sh',
-    args: ['--repo', 'acme/demo'],
-    cwd: 'plain',
-    pathMode: 'no-gh',
-    expect: { exit: 10, checks: [eq('error.code', 'dep_missing'), eq('error.detail.dep', 'gh')] },
-  },
-  {
-    id: 'repo-context-unreachable-404',
-    script: 'repo-context.sh',
-    args: ['--repo', 'acme/demo'],
-    cwd: 'plain',
-    rest: { body: fixture('rest-repo-404') },
-    expect: { exit: 20, checks: [eq('error.code', 'repo_unreachable')] },
-  },
-  {
-    id: 'repo-context-network-fail',
-    script: 'repo-context.sh',
-    args: ['--repo', 'acme/demo'],
-    cwd: 'plain',
-    rest: { body: '', stderr: 'error connecting to github.com: Post https://api.github.com/graphql: dial tcp: connection refused\n', code: 1 },
-    expect: { exit: 20, checks: [eq('error.code', 'repo_unreachable'), eq('error.detail.network', true)] },
-  },
-  {
-    id: 'repo-context-rate-limited',
-    script: 'repo-context.sh',
-    args: ['--repo', 'acme/demo'],
-    cwd: 'plain',
-    rest: { body: fixture('rest-rate-limited-403') },
-    expect: { exit: 30, checks: [eq('error.code', 'rate_limited')] },
-  },
-
-  // ---------------- pr-context：0 / 4 / 11 / 12 / 20 / 21 / 30 ----------------
-  {
-    id: 'pr-context-ok',
-    script: 'pr-context.sh',
-    args: ['42', '--repo', 'acme/demo'],
-    cwd: 'plain',
-    graphql: PR_GQL_OK,
-    expect: {
-      exit: 0,
-      keys: [
-        'number',
-        'title',
-        'state',
-        'draft',
-        'merged',
-        'mergeable',
-        'base',
-        'head',
-        'additions',
-        'deletions',
-        'changed_files',
-        'files',
-        'reviews',
-        'checks.state',
-        'checks.total',
-        'checks.failing',
-        'truncated',
-      ],
-      checks: [
-        eq('number', 42),
-        eq('state', 'open'),
-        eq('base', 'main'),
-        eq('head', 'feat/cache-warmer'),
-        eq('changed_files', 2),
-        eq('checks.failing', 1),
-        eq('checks.total', 2),
-        {
-          label: 'files 形状 {path,status,additions,deletions}',
-          test: (payload) => {
-            const files = getPath(payload, 'files')
-            if (!Array.isArray(files) || files.length !== 2) return 'files expected=2 项 actual=' + JSON.stringify(files)
-            const first = files[0] as Record<string, unknown>
-            if (first.path !== 'src/cache.ts' || first.status !== 'modified') return 'files[0] 字段不符：' + JSON.stringify(first)
-            return null
-          },
-        },
-        {
-          label: 'reviews 形状 {author,state,submitted_at}',
-          test: (payload) => {
-            const reviews = getPath(payload, 'reviews')
-            if (!Array.isArray(reviews) || reviews.length !== 1) return 'reviews expected=1 项 actual=' + JSON.stringify(reviews)
-            const first = reviews[0] as Record<string, unknown>
-            if (first.author !== 'review-bot' || first.state !== 'approved') return 'reviews[0] 字段不符：' + JSON.stringify(first)
-            return null
-          },
-        },
-      ],
-    },
-  },
-  {
-    id: 'pr-context-usage-non-numeric',
-    script: 'pr-context.sh',
-    args: ['abc', '--repo', 'acme/demo'],
-    cwd: 'plain',
-    expect: { exit: 4, checks: [eq('error.code', 'usage')] },
-  },
-  {
-    id: 'pr-context-usage-bad-repo',
-    script: 'pr-context.sh',
-    args: ['42', '--repo', 'a/b/c'],
-    cwd: 'plain',
-    expect: { exit: 4, checks: [eq('error.code', 'usage')] },
-  },
-  {
-    id: 'pr-context-unauth-401',
-    script: 'pr-context.sh',
-    args: ['42', '--repo', 'acme/demo'],
-    cwd: 'plain',
-    graphql: { body: fixture('graphql-401') },
-    expect: { exit: 11, checks: [eq('error.code', 'unauth')] },
-  },
-  {
-    id: 'pr-context-scope-missing-403',
-    script: 'pr-context.sh',
-    args: ['42', '--repo', 'acme/demo'],
-    cwd: 'plain',
-    graphql: { body: fixture('graphql-403-scope') },
-    expect: {
-      exit: 12,
-      checks: [
-        eq('error.code', 'scope_missing'),
-        {
-          label: 'detail.missing_scopes 是数组',
-          test: (payload) =>
-            Array.isArray(getPath(payload, 'error.detail.missing_scopes'))
-              ? null
-              : 'error.detail.missing_scopes 不是数组：' + JSON.stringify(getPath(payload, 'error.detail.missing_scopes')),
-        },
-      ],
-    },
-  },
-  {
-    id: 'pr-context-repo-unreachable',
-    script: 'pr-context.sh',
-    args: ['42', '--repo', 'acme/demo'],
-    cwd: 'plain',
-    graphql: { body: fixture('graphql-repo-null') },
-    expect: { exit: 20, checks: [eq('error.code', 'repo_unreachable')] },
-  },
-  {
-    id: 'pr-context-not-found',
-    script: 'pr-context.sh',
-    args: ['42', '--repo', 'acme/demo'],
-    cwd: 'plain',
-    graphql: { body: fixture('graphql-pr-null') },
-    expect: { exit: 21, checks: [eq('error.code', 'not_found'), eq('error.detail.number', 42)] },
-  },
-  {
-    id: 'pr-context-rate-limited',
-    script: 'pr-context.sh',
-    args: ['42', '--repo', 'acme/demo'],
-    cwd: 'plain',
-    graphql: { body: fixture('graphql-pr-rate-limited') },
-    expect: { exit: 30, checks: [eq('error.code', 'rate_limited')] },
-  },
-
-  // ---------------- review-threads：0 / 4 / 11 / 12 / 21 ----------------
-  {
-    id: 'review-threads-ok',
-    script: 'review-threads.sh',
-    args: ['42', '--repo', 'acme/demo'],
-    cwd: 'plain',
-    graphql: THREADS_PAGES,
-    expect: {
-      exit: 0,
-      keys: ['number', 'threads', 'counts.total', 'counts.unresolved', 'truncated'],
-      checks: [
-        eq('number', 42),
-        eq('counts.total', 3),
-        eq('counts.unresolved', 2),
-        eq('body_excerpt_truncated', true),
-        {
-          label: 'threads 形状与 body_excerpt ≤500',
-          test: (payload) => {
-            const threads = getPath(payload, 'threads')
-            if (!Array.isArray(threads) || threads.length !== 3) return 'threads expected=3 项 actual=' + JSON.stringify(threads)
-            for (const thread of threads as Record<string, any>[]) {
-              for (const key of ['id', 'path', 'line', 'resolved', 'is_outdated', 'comments']) {
-                if (!(key in thread)) return 'thread 缺字段 ' + key + '：' + JSON.stringify(thread)
-              }
-              for (const comment of (thread.comments ?? []) as Record<string, any>[]) {
-                for (const key of ['author', 'created_at', 'body_excerpt']) {
-                  if (!(key in comment)) return 'comment 缺字段 ' + key + '：' + JSON.stringify(comment)
-                }
-                const body = String(comment.body_excerpt ?? '')
-                if ([...body].length > 500) return 'body_excerpt 超过 500 字符：' + [...body].length
-              }
-            }
-            return null
-          },
-        },
-      ],
-    },
-  },
-  {
-    id: 'review-threads-unresolved-only',
-    script: 'review-threads.sh',
-    args: ['42', '--unresolved', '--repo', 'acme/demo'],
-    cwd: 'plain',
-    graphql: THREADS_PAGES,
-    expect: {
-      exit: 0,
-      keys: ['threads', 'counts.total', 'counts.unresolved'],
-      checks: [
-        eq('only_unresolved', true),
-        eq('counts.unresolved', 2),
-        {
-          label: '--unresolved 只留未解决线程',
-          test: (payload) => {
-            const threads = getPath(payload, 'threads')
-            if (!Array.isArray(threads) || threads.length !== 2) return 'threads expected=2 项 actual=' + JSON.stringify(threads)
-            return (threads as Record<string, any>[]).every((thread) => thread.resolved === false)
-              ? null
-              : 'threads 里仍出现 resolved=true 的线程'
-          },
-        },
-      ],
-    },
-  },
-  {
-    id: 'review-threads-usage-no-number',
-    script: 'review-threads.sh',
-    args: ['--repo', 'acme/demo'],
-    cwd: 'plain',
-    expect: { exit: 4, checks: [eq('error.code', 'usage')] },
-  },
-  {
-    id: 'review-threads-unauth-401',
-    script: 'review-threads.sh',
-    args: ['42', '--repo', 'acme/demo'],
-    cwd: 'plain',
-    graphql: { body: fixture('graphql-401') },
-    expect: { exit: 11, checks: [eq('error.code', 'unauth')] },
-  },
-  {
-    id: 'review-threads-scope-missing-403',
-    script: 'review-threads.sh',
-    args: ['42', '--repo', 'acme/demo'],
-    cwd: 'plain',
-    graphql: { body: fixture('graphql-403-scope') },
-    expect: { exit: 12, checks: [eq('error.code', 'scope_missing')] },
-  },
-  {
-    id: 'review-threads-not-found',
-    script: 'review-threads.sh',
-    args: ['42', '--repo', 'acme/demo'],
-    cwd: 'plain',
-    graphql: { body: fixture('graphql-pr-null') },
-    expect: { exit: 21, checks: [eq('error.code', 'not_found')] },
-  },
-]
+import {
+  CODE_ERROR,
+  CONTRACT_CODES,
+  CONTRACT_MATRIX,
+  ENTRY_SCRIPTS,
+  EXPECTED_SCENARIO_COUNT,
+  getPath,
+  LIB_ALLOWLIST_PATH,
+  LIB_PATH,
+  REPO_ROOT,
+  SCENARIOS,
+  SECRET_PATTERNS,
+  SECRET_REGEXES,
+  SHELLCHECK_PIN,
+  SKILL_SCRIPTS_DIR,
+  STUB_DIR,
+  STUB_GH,
+} from './scenarios.mts'
+import type { CwdMode, PathMode, Resp, Scenario } from './scenarios.mts'
 
 // ---------------------------------------------------------------------------
-// 基础设施
+// 小工具
 // ---------------------------------------------------------------------------
-
-type RunContext = {
-  root: string
-  origPath: string
-  farmNoGh: string
-  farmNoJq: string
-}
-
-function getPath(obj: unknown, dotted: string): unknown {
-  let cur: unknown = obj
-  for (const key of dotted.split('.')) {
-    if (cur === null || typeof cur !== 'object') return undefined
-    cur = (cur as Record<string, unknown>)[key]
-  }
-  return cur
-}
 
 // stdout 前 200 字节：按字节切（不是按字符），与失败提示口径一致
 function excerpt(text: string): string {
   return Buffer.from(text, 'utf8').subarray(0, 200).toString('utf8')
 }
 
+const ISO8601_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/
+
 function iso8601Valid(value: unknown): boolean {
   if (typeof value !== 'string' || !ISO8601_RE.test(value)) return false
   return Number.isFinite(Date.parse(value))
 }
 
-// 建一个「剔除某个工具」的符号链接农场：不加 --severity 之外的任何豁免，也不删系统文件
+// ---------------------------------------------------------------------------
+// 环境：路径农场 + 变量隔离
+// ---------------------------------------------------------------------------
+
+type RunContext = {
+  root: string
+  origPath: string
+  homeDir: string
+  farmNoGh: string
+  farmNoJq: string
+}
+
+// 建一个「剔除某个工具」的符号链接农场：不加任何 shellcheck 豁免，也不删系统文件
 function buildFarm(root: string, exclude: string, origPath: string): string {
   const dir = path.join(root, 'farm-' + exclude)
   if (existsSync(dir)) return dir
@@ -616,23 +109,33 @@ function buildFarm(root: string, exclude: string, origPath: string): string {
   return dir
 }
 
-function writeResponse(dir: string, base: string, resp: Resp | undefined): void {
-  if (resp === undefined) return
-  const target = path.join(dir, base)
-  writeFileSync(target, resp.body)
-  if (resp.stderr !== undefined) writeFileSync(target + '.err', resp.stderr)
-  if (resp.code !== undefined) writeFileSync(target + '.code', String(resp.code))
-}
+// 会改变被测脚本判定结果的宿主变量：一律清掉；HOME / XDG 指到每次运行自己的临时目录
+const CLEAR_PREFIXES = ['GIT_', 'GHSKILL_', 'GH_']
+const CLEAR_EXACT = ['GITHUB_TOKEN', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME']
 
-function baseEnv(): Record<string, string> {
+function baseEnv(homeDir: string, poison?: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined) env[key] = value
   }
-  // 清掉会改变脚本行为的宿主环境，保证每次跑的输入一致
-  for (const key of ['GHSKILL_REPO', 'GHSKILL_TIMEOUT', 'GHSKILL_MAX_BYTES', 'GH_HOST', 'GH_TOKEN', 'GITHUB_TOKEN']) {
-    delete env[key]
+  if (poison !== undefined) {
+    for (const [key, value] of Object.entries(poison)) env[key] = value
   }
+  for (const key of Object.keys(env)) {
+    if (CLEAR_EXACT.includes(key)) {
+      delete env[key]
+      continue
+    }
+    for (const prefix of CLEAR_PREFIXES) {
+      if (key.startsWith(prefix)) {
+        delete env[key]
+        break
+      }
+    }
+  }
+  env.HOME = homeDir
+  env.XDG_CONFIG_HOME = path.join(homeDir, '.config')
+  env.XDG_CACHE_HOME = path.join(homeDir, '.cache')
   return env
 }
 
@@ -647,58 +150,18 @@ function pathFor(mode: PathMode, ctx: RunContext): string {
   }
 }
 
-type ScriptRun = { status: number | null; stdout: string; stderr: string; timedOut: boolean }
+// ---------------------------------------------------------------------------
+// scenario 执行
+// ---------------------------------------------------------------------------
 
-function runScript(scenario: Scenario, ctx: RunContext): { run: ScriptRun; argv: string[][] } {
-  const dir = path.join(ctx.root, 'scenarios', scenario.id)
-  mkdirSync(dir, { recursive: true })
-  const responsesDir = path.join(dir, 'responses')
-  mkdirSync(responsesDir, { recursive: true })
-  const argvLog = path.join(dir, 'argv.log')
-  writeFileSync(argvLog, '')
-
-  writeResponse(responsesDir, 'gh-version', GH_VERSION)
-  writeResponse(responsesDir, 'auth-status', scenario.auth ?? AUTH_OK)
-  writeResponse(responsesDir, 'api-rest', scenario.rest)
-  if (Array.isArray(scenario.graphql)) {
-    scenario.graphql.forEach((resp, index) => {
-      writeResponse(responsesDir, 'api-graphql', index === 0 ? resp : undefined)
-      if (index > 0) writeResponse(responsesDir, 'api-graphql.' + (index + 1), resp)
-    })
-  } else {
-    writeResponse(responsesDir, 'api-graphql', scenario.graphql)
-  }
-
-  const cwd = path.join(dir, 'cwd')
-  mkdirSync(cwd, { recursive: true })
-  if (scenario.cwd === 'git-repo') {
-    spawnSync('git', ['init', '-q'], { cwd, encoding: 'utf8' })
-    spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/demo.git'], { cwd, encoding: 'utf8' })
-  }
-
-  const env = baseEnv()
-  env.PATH = pathFor(scenario.pathMode ?? 'stub', ctx)
-  env.GS_STUB_DIR = responsesDir
-  env.GS_STUB_ARGV_LOG = argvLog
-  for (const [key, value] of Object.entries(scenario.env ?? {})) env[key] = value
-
-  const scriptPath = path.join(SKILL_SCRIPTS_DIR, scenario.script)
-  const res = spawnSync('bash', [scriptPath, ...(scenario.args ?? [])], {
-    cwd,
-    env,
-    encoding: 'utf8',
-    timeout: 60000,
-  })
-  return {
-    run: {
-      status: res.status,
-      stdout: res.stdout ?? '',
-      stderr: res.stderr ?? '',
-      timedOut: res.error !== undefined && (res.error as NodeJS.ErrnoException).code === 'ETIMEDOUT',
-    },
-    argv: readArgvLog(argvLog),
-  }
+function writeResponse(dir: string, base: string, resp: Resp | undefined): void {
+  if (resp === undefined) return
+  writeFileSync(path.join(dir, base), resp.body)
+  if (resp.stderr !== undefined) writeFileSync(path.join(dir, base + '.err'), resp.stderr)
+  if (resp.code !== undefined) writeFileSync(path.join(dir, base + '.code'), String(resp.code))
 }
+
+type ScriptRun = { status: number | null; stdout: string; stderr: string; timedOut: boolean }
 
 const RECORD_SEP = '\u001e'
 const FIELD_SEP = '\u001f'
@@ -712,9 +175,62 @@ function readArgvLog(logPath: string): string[][] {
     .map((record) => record.split(FIELD_SEP))
 }
 
+function runScript(scenario: Scenario, ctx: RunContext, poison?: Record<string, string>): { run: ScriptRun; argv: string[][] } {
+  const dir = path.join(ctx.root, 'scenarios', scenario.id)
+  mkdirSync(dir, { recursive: true })
+  const responsesDir = path.join(dir, 'responses')
+  mkdirSync(responsesDir, { recursive: true })
+  const argvLog = path.join(dir, 'argv.log')
+  writeFileSync(argvLog, '')
+
+  writeResponse(responsesDir, 'gh-version', { body: 'gh version 2.62.0 (2025-11-01)\n' });
+  writeResponse(responsesDir, 'auth-status', scenario.auth);
+  writeResponse(responsesDir, 'api-rest', scenario.rest);
+  if (Array.isArray(scenario.graphql)) {
+    scenario.graphql.forEach((resp, index) => {
+      if (index === 0) writeResponse(responsesDir, 'api-graphql', resp);
+      else writeResponse(responsesDir, 'api-graphql.' + (index + 1), resp);
+    });
+  } else {
+    writeResponse(responsesDir, 'api-graphql', scenario.graphql);
+  }
+
+  const cwd = path.join(dir, 'cwd')
+  mkdirSync(cwd, { recursive: true })
+  if (scenario.cwd === 'git-repo') {
+    spawnSync('git', ['init', '-q'], { cwd, encoding: 'utf8' });
+    spawnSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/demo.git'], { cwd, encoding: 'utf8' });
+  }
+
+  const env = baseEnv(ctx.homeDir, poison)
+  env.PATH = pathFor(scenario.pathMode ?? 'stub', ctx)
+  env.GS_STUB_DIR = responsesDir
+  env.GS_STUB_ARGV_LOG = argvLog
+  for (const [key, value] of Object.entries(scenario.env ?? {})) env[key] = value
+
+  const scriptPath = path.join(SKILL_SCRIPTS_DIR, scenario.script)
+  const res = spawnSync('bash', [scriptPath, ...(scenario.args ?? [])], {
+    cwd,
+    env,
+    encoding: 'utf8',
+    timeout: 60000,
+  });
+  return {
+    run: {
+      status: res.status,
+      stdout: res.stdout ?? '',
+      stderr: res.stderr ?? '',
+      timedOut: res.error !== undefined && (res.error as NodeJS.ErrnoException).code === 'ETIMEDOUT',
+    },
+    argv: readArgvLog(argvLog),
+  };
+}
+// ---------------------------------------------------------------------------
+// L3-6 只读分类器（按「子命令 + 端点 + 文档体」判，不按 argv 字面判 POST）
+// ---------------------------------------------------------------------------
+
 type Verdict = { ok: boolean; reason: string }
 
-// §5.1：只读断言按「端点 + 文档体」判，不按 argv 里的 POST 字面判成写路径
 function classifyInvocation(argv: string[]): Verdict {
   if (argv.length === 0) return { ok: false, reason: '空 argv' }
   const head = argv[0]
@@ -722,7 +238,7 @@ function classifyInvocation(argv: string[]): Verdict {
   if (head === 'auth') {
     return argv[1] === 'status'
       ? { ok: true, reason: '认证状态查询' }
-      : { ok: false, reason: 'gh auth 只允许 status（其它子命令会碰凭据）' }
+      : { ok: false, reason: 'gh auth 只允许 status（其它子命令会碰凭据或改配置）' }
   }
   if (head !== 'api') return { ok: false, reason: '非只读子命令 gh ' + head }
 
@@ -739,6 +255,10 @@ function classifyInvocation(argv: string[]): Verdict {
     if (token === '-X' || token === '--method') {
       methods.push((argv[index + 1] ?? '').toUpperCase())
       index += 1
+      continue
+    }
+    if (token.startsWith('--method=') || token.startsWith('-X')) {
+      methods.push(token.slice(token.indexOf('=') === -1 ? 2 : token.indexOf('=') + 1).toUpperCase())
       continue
     }
     if (token === '-H' || token === '--header' || token === '--hostname') {
@@ -766,11 +286,33 @@ function classifyInvocation(argv: string[]): Verdict {
   return { ok: true, reason: 'REST 只读 GET ' + endpoint }
 }
 
+// 分类器自测表：正例（只读）与反例（写路径）都必须判对，改恒真/改恒假都会红
+const CLASSIFIER_CASES: Array<{ argv: string[]; ok: boolean; why: string }> = [
+  { argv: ['--version'], ok: true, why: '版本查询' },
+  { argv: ['auth', 'status'], ok: true, why: '认证状态' },
+  { argv: ['api', '--include', 'repos/acme/demo'], ok: true, why: 'REST GET' },
+  { argv: ['api', '--include', 'graphql', '-f', 'query=query($o:String!){viewer{login}}'], ok: true, why: 'graphql 查询' },
+  { argv: ['api', '--include', 'graphql', '-f', 'query=query{repository(owner:\"a\",name:\"b\"){nameWithOwner}}', '-f', 'owner=acme'], ok: true, why: 'graphql 查询带变量' },
+  { argv: ['pr', 'merge', '42', '--squash'], ok: false, why: 'pr merge' },
+  { argv: ['pr', 'create', '--title', 'x'], ok: false, why: 'pr create' },
+  { argv: ['issue', 'close', '1'], ok: false, why: 'issue close' },
+  { argv: ['release', 'create', 'v1.0.0'], ok: false, why: 'release create' },
+  { argv: ['api', '--include', 'repos/acme/demo', '-X', 'POST'], ok: false, why: 'REST -X POST' },
+  { argv: ['api', '--include', 'repos/acme/demo', '--method=PATCH'], ok: false, why: 'REST --method=PATCH' },
+  { argv: ['api', '--include', 'repos/acme/demo', '-f', 'name=x'], ok: false, why: 'REST 带 -f 字段' },
+  { argv: ['api', '--include', 'graphql', '-f', 'query=mutation{deleteThing}'], ok: false, why: 'graphql mutation' },
+  { argv: ['api', '--include', 'graphql', '-f', 'query=subscription{events}'], ok: false, why: 'graphql subscription' },
+  { argv: ['api', '--include', 'graphql'], ok: false, why: 'graphql 缺文档体' },
+  { argv: ['auth', 'token'], ok: false, why: 'auth token（会打印凭据）' },
+  { argv: ['api', '--include'], ok: false, why: '缺端点' },
+];
+
 // ---------------------------------------------------------------------------
 // L3-1 静态检查
 // ---------------------------------------------------------------------------
 
-type StepResult = { info: string; failures: string[] }
+type Finding = { file: string; line: number; code: string; message: string; symbol: string }
+type AllowEntry = { code: string; symbol: string; reason: string }
 
 function findShellcheck(): string | null {
   const res = spawnSync('bash', ['-c', 'command -v shellcheck'], { encoding: 'utf8', env: process.env })
@@ -778,48 +320,137 @@ function findShellcheck(): string | null {
   return found === '' ? null : found
 }
 
-function shellcheckFailureLines(output: string): string[] {
+function shellcheckVersion(bin: string): string {
+  const out = spawnSync(bin, ['--version'], { encoding: 'utf8' }).stdout ?? ''
+  const line = out.split('\n').find((item) => item.startsWith('version:')) ?? 'version: unknown'
+  return line.replace('version:', '').trim()
+}
+
+// 把 shellcheck 文本输出（fail-fast 用的 -x 模式）折成失败行
+function shellcheckTextFailures(output: string, unit: string): string[] {
   const lines: string[] = []
-  const blocks = output.split(/\n\n+/)
-  for (const block of blocks) {
+  for (const block of output.split(/\n\n+/)) {
     const where = /^In (\S+) line (\d+):/m.exec(block)
     const rule = /\b(SC\d+)\b/.exec(block)
     if (where === null || rule === null) continue
     const relative = path.relative(REPO_ROOT, path.resolve(where[1])).split(path.sep).join('/')
     const file = relative.startsWith('..') ? where[1] : relative
-    lines.push('L3 shellcheck-scripts ' + file + ':' + where[2] + ': ' + rule[1] + ' 静态检查未通过（shellcheck --severity=warning）')
+    lines.push('L3 ' + unit + ' ' + file + ':' + where[2] + ': ' + rule[1] + ' 静态检查未通过（shellcheck --severity=warning）')
   }
   return lines
 }
 
-function runShellcheckStep(): StepResult {
-  const bin = findShellcheck()
-  if (bin === null) {
-    return {
-      info: 'L3 shellcheck 缺失：PATH 上找不到 shellcheck',
-      failures: [
-        'L3 shellcheck-scripts setup: PATH 上找不到 shellcheck（L3-1 是阻断项，缺工具即失败，不 skip）；本地安装见 PR 描述，CI 由 ci.yml 的 l3 脚本 job 安装',
-      ],
-    }
+function shellcheckFindings(bin: string, target: string): Finding[] {
+  const res = spawnSync(bin, ['-f', 'json', '--severity=warning', target], { encoding: 'utf8' })
+  const raw = (res.stdout ?? '').trim()
+  if (raw === '') return []
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return [{ file: target, line: 0, code: 'SC0000', message: 'shellcheck 输出不是合法 JSON：' + excerpt(raw), symbol: '' }]
   }
-  const versionLine = (spawnSync(bin, ['--version'], { encoding: 'utf8' }).stdout ?? '')
-    .split('\n')
-    .find((line) => line.startsWith('version:')) ?? 'version: unknown'
-  const targets = ENTRY_SCRIPTS.map((name) => path.join(SKILL_SCRIPTS_DIR, name))
-  const entryRun = spawnSync(bin, ['-x', '--severity=warning', ...targets], { encoding: 'utf8' })
-  const failures: string[] = []
-  if (entryRun.status !== 0) failures.push(...shellcheckFailureLines((entryRun.stdout ?? '') + (entryRun.stderr ?? '')))
-
-  // 测试自己的替身脚本也要过同一口径，避免「测试代码没被检查」
-  const stubRun = spawnSync(bin, ['--severity=warning', STUB_GH], { encoding: 'utf8' })
-  if (stubRun.status !== 0) failures.push(...shellcheckFailureLines((stubRun.stdout ?? '') + (stubRun.stderr ?? '')))
-
-  return {
-    info: 'L3 shellcheck ' + versionLine.replace('version:', '').trim() + ' scope=' + ENTRY_SCRIPTS.length + ' entries(-x) + stub',
-    failures,
-  }
+  if (!Array.isArray(parsed)) return []
+  const source = existsSync(target) ? readFileSync(target, 'utf8').split('\n') : []
+  return parsed.map((item) => {
+    const record = item as Record<string, unknown>
+    const code = 'SC' + String(record.code ?? '')
+    const line = Number(record.line ?? 0)
+    const message = String(record.message ?? '')
+    return { file: String(record.file ?? target), line, code, message, symbol: symbolOf(code, message, source, line) };
+  });
 }
 
+// 豁免按「码 + 符号」登记：SC2034 的符号在 message 里，其它码从出问题的那一行源码里取左侧变量名
+function symbolOf(code: string, message: string, source: string[], line: number): string {
+  if (code === 'SC2034') {
+    const matched = /^(\S+) appears unused/.exec(message)
+    if (matched !== null) return matched[1]
+    return ''
+  }
+  const text = source[line - 1] ?? ''
+  const assigned = /^\s*([A-Za-z_][A-Za-z0-9_]*)=/.exec(text)
+  return assigned === null ? '' : assigned[1]
+}
+
+function loadAllowlist(): AllowEntry[] {
+  if (!existsSync(LIB_ALLOWLIST_PATH)) return []
+  const entries: AllowEntry[] = []
+  for (const raw of readFileSync(LIB_ALLOWLIST_PATH, 'utf8').split('\n')) {
+    const line = raw.trim()
+    if (line === '' || line.startsWith('#')) continue
+    const parts = line.split(/\s+/);
+    if (parts.length < 2) continue
+    entries.push({ code: parts[0], symbol: parts[1], reason: parts.slice(2).join(' ') });
+  }
+  return entries;
+}
+
+type StepResult = { infos: string[]; failures: Array<{ unit: string; line: string }> };
+
+function runShellcheckStep(bin: string | null): StepResult {
+  const failures: Array<{ unit: string; line: string }> = [];
+  const infos: string[] = [];
+  if (bin === null) {
+    failures.push({
+      unit: 'shellcheck-scripts',
+      line: 'L3 shellcheck-scripts setup: PATH 上找不到 shellcheck（L3-1 是阻断项，缺工具即失败，不 skip）；安装口径见 tests/scripts/README.md',
+    });
+    return { infos, failures };
+  }
+  const version = shellcheckVersion(bin);
+  infos.push('L3 shellcheck ' + version + '（pin ' + SHELLCHECK_PIN.version + '）范围：四入口 -x + _lib.sh + stub');
+
+  // a) 四条入口脚本：-x 跟随 source，必须零输出
+  const entryTargets = ENTRY_SCRIPTS.map((name) => path.join(SKILL_SCRIPTS_DIR, name));
+  const entryRun = spawnSync(bin, ['-x', '--severity=warning', ...entryTargets], { encoding: 'utf8' });
+  if (entryRun.status !== 0) {
+    for (const line of shellcheckTextFailures((entryRun.stdout ?? '') + (entryRun.stderr ?? ''), 'shellcheck-scripts')) {
+      failures.push({ unit: 'shellcheck-scripts', line });
+    }
+  }
+
+  // b) _lib.sh 独立输入：只有登记项不判红（这样库里的静态缺陷真的能让套件红）
+  const allowlist = loadAllowlist();
+  const libFindings = shellcheckFindings(bin, LIB_PATH);
+  const used = new Set<string>();
+  for (const finding of libFindings) {
+    const key = finding.code + '|' + finding.symbol;
+    if (allowlist.some((entry) => entry.code + '|' + entry.symbol === key)) {
+      used.add(key);
+      continue;
+    }
+    failures.push({
+      unit: 'shellcheck-lib',
+      line:
+        'L3 shellcheck-lib skills/github/scripts/_lib.sh:' +
+        String(finding.line) +
+        ': ' +
+        finding.code +
+        ' 静态检查未通过（' +
+        finding.message +
+        '）；确认不是误报就修，属误报则登记进 skills/github/scripts/.shellcheck-allowlist',
+    });
+  }
+  // 豁免清单不许腐烂：登记项必须仍然命中
+  for (const entry of allowlist) {
+    if (used.has(entry.code + '|' + entry.symbol)) continue;
+    failures.push({
+      unit: 'selfcheck-allowlist',
+      line: 'L3 selfcheck-allowlist skills/github/scripts/.shellcheck-allowlist: 登记的豁免 ' + entry.code + ' ' + entry.symbol + ' 已经不再命中（库改了？）→ 删掉这条登记',
+    });
+  }
+  infos.push('L3 shellcheck-lib 未登记问题 ' + String(libFindings.length - used.size) + ' 条；豁免命中 ' + String(used.size) + '/' + String(allowlist.length) + ' 条');
+
+  // c) 测试替身自身也要过同一口径
+  const stubRun = spawnSync(bin, ['--severity=warning', STUB_GH], { encoding: 'utf8' });
+  if (stubRun.status !== 0) {
+    for (const line of shellcheckTextFailures((stubRun.stdout ?? '') + (stubRun.stderr ?? ''), 'shellcheck-stub')) {
+      failures.push({ unit: 'shellcheck-stub', line });
+    }
+  }
+  return { infos, failures };
+}
 // ---------------------------------------------------------------------------
 // L3-2..L3-6 场景断言
 // ---------------------------------------------------------------------------
@@ -832,27 +463,23 @@ function assertScenario(scenario: Scenario, run: ScriptRun, argv: string[][]): s
   }
   const stdoutExcerpt = 'stdout[:200]=' + JSON.stringify(excerpt(run.stdout))
 
-  // 超时：契约要求绝不 hang
   if (run.timedOut) {
     fail('脚本超过 60s 未返回（契约 §5.1：超时按退路码返回，绝不 hang）', stdoutExcerpt)
     return failures
   }
 
-  // L3-3 退出码精确相等（失败行必须是这个形状）
   const expectedExit = scenario.expect.exit
   if (run.status !== expectedExit) {
-    fail('expected exit=' + expectedExit + ' actual=' + String(run.status), stdoutExcerpt)
+    fail('expected exit=' + String(expectedExit) + ' actual=' + String(run.status), stdoutExcerpt)
     return failures
   }
 
-  // L3-3 stdout 单行
   const singleLine = run.stdout.endsWith('\n') && !run.stdout.slice(0, -1).includes('\n')
   if (!singleLine) {
     fail('stdout 非单行（契约 §5.1：stdout 恒为单行 JSON）', 'lines=' + String(run.stdout.split('\n').length) + ' ' + stdoutExcerpt)
     return failures
   }
 
-  // L3-3 可 JSON.parse
   let payload: Record<string, any>
   try {
     payload = JSON.parse(run.stdout) as Record<string, any>
@@ -865,7 +492,6 @@ function assertScenario(scenario: Scenario, run: ScriptRun, argv: string[][]): s
     return failures
   }
 
-  // L3-3 schema_version / ok / error.code
   if (payload.schema_version !== 1) {
     fail('schema_version 不符：expected=1 actual=' + JSON.stringify(payload.schema_version), stdoutExcerpt)
   }
@@ -881,14 +507,12 @@ function assertScenario(scenario: Scenario, run: ScriptRun, argv: string[][]): s
     }
   }
 
-  // L3-3 payload 必需键（成功场景）
   if (expectedExit === 0) {
     for (const key of scenario.expect.keys ?? []) {
       if (getPath(payload, key) === undefined) fail('契约要求的 payload 键缺失：' + key, stdoutExcerpt)
     }
   }
 
-  // L3-4 限流语义
   if (expectedExit === 30) {
     const resetAt = getPath(payload, 'rate_limit.reset_at')
     if (resetAt === undefined) {
@@ -898,7 +522,6 @@ function assertScenario(scenario: Scenario, run: ScriptRun, argv: string[][]): s
     }
   }
 
-  // L3-5 不泄密（stderr 为主，stdout 一并扫）
   for (const [stream, text] of [
     ['stderr', run.stderr],
     ['stdout', run.stdout],
@@ -911,12 +534,10 @@ function assertScenario(scenario: Scenario, run: ScriptRun, argv: string[][]): s
     }
   }
 
-  // §7 观测：stderr 必须有一行 k=v 诊断（ts= script= exit= dur_ms= host=）
   if (!run.stderr.includes('script=' + scenario.script.replace('.sh', '')) || !run.stderr.includes('exit=' + String(expectedExit))) {
-    fail('stderr 缺 k=v 诊断行（脚本=script= 退出码=exit=）', 'stderr[:200]=' + JSON.stringify(excerpt(run.stderr)))
+    fail('stderr 缺 k=v 诊断行（script= / exit=）', 'stderr[:200]=' + JSON.stringify(excerpt(run.stderr)))
   }
 
-  // L3-6 只读边界
   for (const invocation of argv) {
     const verdict = classifyInvocation(invocation)
     if (!verdict.ok) {
@@ -924,7 +545,20 @@ function assertScenario(scenario: Scenario, run: ScriptRun, argv: string[][]): s
     }
   }
 
-  // 场景自带断言
+  if (scenario.expect.maxStdoutBytes !== undefined) {
+    const bytes = Buffer.byteLength(run.stdout, 'utf8')
+    if (bytes > scenario.expect.maxStdoutBytes) {
+      fail('stdout 体积超上限：expected<=' + String(scenario.expect.maxStdoutBytes) + ' actual=' + String(bytes) + ' 字节', stdoutExcerpt)
+    }
+  }
+
+  for (const needle of scenario.expect.argvIncludes ?? []) {
+    const joined = argv.map((invocation) => invocation.join(' '))
+    if (!joined.some((text) => text.includes(needle))) {
+      fail('stub argv 里没出现 ' + JSON.stringify(needle) + '（参数没有真的进请求）', 'argv=' + JSON.stringify(joined).slice(0, 200))
+    }
+  }
+
   for (const check of scenario.expect.checks ?? []) {
     const fact = check.test(payload)
     if (fact !== null) fail(fact, stdoutExcerpt)
@@ -934,16 +568,126 @@ function assertScenario(scenario: Scenario, run: ScriptRun, argv: string[][]): s
 }
 
 // ---------------------------------------------------------------------------
+// 自检：测试自己的测试
+// ---------------------------------------------------------------------------
+
+type FailureSink = (unit: string, line: string) => void
+
+function selfCheckMatrix(report: FailureSink): void {
+  if (SCENARIOS.length !== EXPECTED_SCENARIO_COUNT) {
+    report(
+      'selfcheck-matrix',
+      'L3 selfcheck-matrix scenarios.mts: 场景数 expected=' + String(EXPECTED_SCENARIO_COUNT) + ' actual=' + String(SCENARIOS.length) + '（删/加场景必须同时改常量；评审反例：删场景后仍 L3 OK）',
+    );
+  }
+  const ids = new Set<string>()
+  for (const scenario of SCENARIOS) {
+    if (ids.has(scenario.id)) report('selfcheck-matrix', 'L3 selfcheck-matrix scenarios.mts: 场景 id 重复：' + scenario.id)
+    ids.add(scenario.id)
+  }
+  for (const script of new Set(SCENARIOS.map((scenario) => scenario.script))) {
+    if (CONTRACT_MATRIX[script] === undefined) {
+      report('selfcheck-matrix', 'L3 selfcheck-matrix scenarios.mts: 场景表出现 §5.1 契约表外的脚本 ' + script)
+    }
+  }
+  for (const [script, codes] of Object.entries(CONTRACT_MATRIX)) {
+    const have = new Set(SCENARIOS.filter((scenario) => scenario.script === script).map((scenario) => scenario.expect.exit))
+    for (const code of codes) {
+      if (!have.has(code)) {
+        report(
+          'selfcheck-matrix',
+          'L3 selfcheck-matrix scenarios.mts: ' + script + ' 缺退出码 ' + String(code) + ' 的场景（§5.1 逐脚本表要求；评审反例：把 20 改成 21 仍全绿）',
+        );
+      }
+    }
+    for (const code of have) {
+      if (!codes.includes(code)) {
+        report('selfcheck-matrix', 'L3 selfcheck-matrix scenarios.mts: ' + script + ' 出现 §5.1 未列的退出码 ' + String(code) + '（断言越出契约）')
+      }
+    }
+  }
+  const allCodes = new Set(SCENARIOS.map((scenario) => scenario.expect.exit))
+  for (const code of CONTRACT_CODES) {
+    if (!allCodes.has(code)) report('selfcheck-matrix', 'L3 selfcheck-matrix scenarios.mts: 全表缺退出码 ' + String(code))
+  }
+}
+
+function selfCheckClassifier(report: FailureSink): void {
+  for (const item of CLASSIFIER_CASES) {
+    const verdict = classifyInvocation(item.argv)
+    if (verdict.ok === item.ok) continue
+    report(
+      'selfcheck-classifier',
+      'L3 selfcheck-classifier run.mts: 分类器判错（' + item.why + '）：argv=' + JSON.stringify(item.argv.join(' ')) +
+        ' expected ok=' + String(item.ok) + ' actual ok=' + String(verdict.ok) + '（' + verdict.reason + '）',
+    );
+  }
+}
+
+function selfCheckShellcheckPin(bin: string | null, report: FailureSink): void {
+  if (bin === null) return
+  const version = shellcheckVersion(bin)
+  if (version === SHELLCHECK_PIN.version) return
+  report(
+    'selfcheck-shellcheck-pin',
+    'L3 selfcheck-shellcheck-pin run.mts: 本地 shellcheck 版本 ' + version + ' 与 pin ' + SHELLCHECK_PIN.version + ' 不一致（判据会随版本漂移；真源：tests/scripts/scenarios.mts 的 SHELLCHECK_PIN）',
+  );
+}
+
+function stubGuard(report: FailureSink): void {
+  const res = spawnSync('bash', ['-c', 'command -v gh'], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: STUB_DIR + path.delimiter + (process.env.PATH ?? '') },
+  });
+  const resolved = (res.stdout ?? '').trim()
+  if (resolved === STUB_GH) return
+  report('stub-guard', 'L3 stub-guard run.mts: stub 没有压住真实 gh（command -v gh → ' + JSON.stringify(resolved) + '），拒绝跑矩阵');
+}
+
+function selfCheckEnvIsolation(ctx: RunContext, report: FailureSink): void {
+  const scenario = SCENARIOS.find((item) => item.id === 'repo-context-usage-no-repo')
+  if (scenario === undefined) {
+    report('selfcheck-env-isolation', 'L3 selfcheck-env-isolation run.mts: 找不到用于隔离自检的场景 repo-context-usage-no-repo');
+    return
+  }
+  const clean = runScript(scenario, ctx)
+  const poisoned = runScript(scenario, ctx, {
+    GIT_DIR: path.join(REPO_ROOT, '.git'),
+    GIT_WORK_TREE: REPO_ROOT,
+    HOME: '/nonexistent-ghskill-home',
+  });
+  if (poisoned.run.status === clean.run.status && poisoned.run.stdout === clean.run.stdout) return;
+  report(
+    'selfcheck-env-isolation',
+    'L3 selfcheck-env-isolation run.mts: 父进程注入 GIT_DIR/GIT_WORK_TREE/HOME 后场景结果改变（clean exit=' +
+      String(clean.run.status) +
+      ' poisoned exit=' +
+      String(poisoned.run.status) +
+      '）→ 环境隔离没生效，会出假红',
+  );
+}
+
+// ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
 
 function listScenarios(): void {
-  const sorted = [...scenarios].sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+  const sorted = [...SCENARIOS].sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
   for (const scenario of sorted) {
     process.stdout.write(scenario.id + ' ' + scenario.script + ' exit=' + String(scenario.expect.exit) + '\n')
   }
-  const codes = [...new Set(scenarios.map((scenario) => scenario.expect.exit))].sort((left, right) => left - right)
-  process.stdout.write('L3 list ' + String(scenarios.length) + ' scenario(s) codes=' + codes.join(',') + '\n')
+  const codes = [...new Set(SCENARIOS.map((scenario) => scenario.expect.exit))].sort((left, right) => left - right)
+  process.stdout.write('L3 list ' + String(SCENARIOS.length) + ' scenario(s) codes=' + codes.join(',') + '\n')
+  for (const [script, want] of Object.entries(CONTRACT_MATRIX)) {
+    const have = [...new Set(SCENARIOS.filter((scenario) => scenario.script === script).map((scenario) => scenario.expect.exit))].sort((left, right) => left - right)
+    process.stdout.write('L3 list ' + script + ' 契约=' + want.join(',') + ' 场景=' + have.join(',') + '\n')
+  }
+}
+
+function printShellcheckPin(): void {
+  process.stdout.write('SHELLCHECK_VERSION=' + SHELLCHECK_PIN.version + '\n')
+  process.stdout.write('SHELLCHECK_SHA256_x86_64=' + SHELLCHECK_PIN.sha256.x86_64 + '\n')
+  process.stdout.write('SHELLCHECK_SHA256_aarch64=' + SHELLCHECK_PIN.sha256.aarch64 + '\n')
 }
 
 function main(): void {
@@ -952,85 +696,77 @@ function main(): void {
     listScenarios()
     return
   }
+  if (args.includes('--print-shellcheck-pin')) {
+    printShellcheckPin()
+    return
+  }
   const onlyArg = args.find((arg) => arg.startsWith('--only='))
   const only = onlyArg === undefined ? null : onlyArg.slice('--only='.length)
   const dumpArg = args.find((arg) => arg.startsWith('--dump='))
   const dumpPath = dumpArg === undefined ? null : dumpArg.slice('--dump='.length)
-
-  const selected = only === null ? scenarios : scenarios.filter((scenario) => scenario.id.includes(only))
+  const selected = only === null ? SCENARIOS : SCENARIOS.filter((scenario) => scenario.id.includes(only))
   if (selected.length === 0) {
-    process.stdout.write('L3 selection selection: --only=' + String(only) + ' 没有匹配到任何场景\n')
+    process.stdout.write('L3 selection run.mts: --only=' + String(only) + ' 没有匹配到任何场景\n')
     process.stdout.write('L3 FAILED 1 scenario(s)\n')
     process.exitCode = 1
     return
   }
 
   const root = mkdtempSync(path.join(os.tmpdir(), 'ghskill-l3-'))
+  const homeDir = path.join(root, 'home')
+  mkdirSync(path.join(homeDir, '.config'), { recursive: true })
+  mkdirSync(path.join(homeDir, '.cache'), { recursive: true })
   const origPath = process.env.PATH ?? ''
   const ctx: RunContext = {
     root,
     origPath,
+    homeDir,
     farmNoGh: buildFarm(root, 'gh', origPath),
     farmNoJq: buildFarm(root, 'jq', origPath),
   }
 
   const failures: string[] = []
-  const infos: string[] = []
-
-  // 安全闸：stub 必须压住真实 gh，否则测试会打真网络
-  const shadow = spawnSync('bash', ['-c', 'command -v gh'], {
-    encoding: 'utf8',
-    env: { ...process.env, PATH: STUB_DIR + path.delimiter + origPath },
-  })
-  const resolvedGh = (shadow.stdout ?? '').trim()
-  if (resolvedGh !== STUB_GH) {
-    failures.push('L3 stub-guard matrix: stub 没有压住真实 gh（command -v gh → ' + JSON.stringify(resolvedGh) + '），拒绝跑矩阵')
-    process.stdout.write(failures.join('\n') + '\n')
-    process.stdout.write('L3 FAILED 1 scenario(s)\n')
-    rmSync(root, { recursive: true, force: true })
-    process.exitCode = 1
-    return
+  const failedUnits = new Set<string>()
+  const report: FailureSink = (unit, line) => {
+    failures.push(line)
+    failedUnits.add(unit)
   }
 
-  // L3-1 永远跑：--only 只过滤场景，不给静态检查留绕过口
-  const shellcheckStep = runShellcheckStep()
-  infos.push(shellcheckStep.info)
-  failures.push(...shellcheckStep.failures)
+  // 1) 自检（不受 --only 影响，任何一条红都算失败）
+  selfCheckMatrix(report)
+  stubGuard(report)
+  const bin = findShellcheck()
+  selfCheckShellcheckPin(bin, report)
+  selfCheckClassifier(report)
+  selfCheckEnvIsolation(ctx, report)
 
-  // L3-2 覆盖度自检：8 个码必须都有场景
-  const codes = new Set(selected.map((scenario) => scenario.expect.exit))
-  const missingCodes = CONTRACT_CODES.filter((code) => !codes.has(code))
-  if (only === null && missingCodes.length > 0) {
-    failures.push('L3 matrix-codes matrix: 场景矩阵缺少退出码覆盖 ' + missingCodes.join(','))
-  }
+  // 2) L3-1 静态检查（永远跑，不存在跳过开关）
+  const step = runShellcheckStep(bin)
+  for (const info of step.infos) process.stdout.write(info + '\n')
+  for (const failure of step.failures) report(failure.unit, failure.line)
 
-  const failedScenarios = new Set<string>()
+  // 3) 场景矩阵
   const dumpLines: string[] = []
   for (const scenario of selected) {
     const { run, argv } = runScript(scenario, ctx)
     const scenarioFailures = assertScenario(scenario, run, argv)
-    for (const line of scenarioFailures) {
-      failures.push(line)
-      failedScenarios.add(scenario.id)
-    }
+    for (const line of scenarioFailures) report(scenario.id, line)
     dumpLines.push(JSON.stringify({ id: scenario.id, exit: run.status, stdout: run.stdout }))
   }
   if (dumpPath !== null) writeFileSync(dumpPath, dumpLines.join('\n') + '\n')
-
   rmSync(root, { recursive: true, force: true })
 
-  for (const info of infos) process.stdout.write(info + '\n')
+  // 4) 报告
+  const codes = [...new Set(selected.map((scenario) => scenario.expect.exit))].sort((left, right) => left - right)
   process.stdout.write(
-    'L3 场景矩阵：' + String(selected.length) + ' scenario(s)；覆盖退出码 ' + [...new Set(selected.map((s) => s.expect.exit))].sort((a, b) => a - b).join(',') + '\n',
+    'L3 场景矩阵：' + String(selected.length) + ' scenario(s)；覆盖退出码 ' + codes.join(',') + '；自检 5 项\n',
   )
   if (failures.length === 0) {
     process.stdout.write('L3 OK ' + String(selected.length) + ' scenarios\n')
     return
   }
   for (const line of failures) process.stdout.write(line + '\n')
-  // shellcheck 作为一项伪场景计入失败数，避免「静态检查红了但计数是 0」
-  const failedCount = failedScenarios.size + (shellcheckStep.failures.length > 0 ? 1 : 0)
-  process.stdout.write('L3 FAILED ' + String(failedCount) + ' scenario(s)\n')
+  process.stdout.write('L3 FAILED ' + String(failedUnits.size) + ' scenario(s)\n')
   process.exitCode = 1
 }
 
