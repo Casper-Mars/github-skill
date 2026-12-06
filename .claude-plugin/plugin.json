@@ -1,0 +1,7 @@
+{
+  "name": "github-skill",
+  "version": "0.1.0",
+  "description": "PR review, issue triage, release workflows. Use when asked to review a pull request, triage or label issues, or cut and publish a release with git and gh.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/Casper-Mars/github-skill"
+}

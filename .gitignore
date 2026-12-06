@@ -155,3 +155,8 @@ vite.config.ts.timestamp-*
 .nx/cache
 .nx/workspace-data
 .nx/migrate-runs
+
+# DSH 插件包的生成物：包内 skills/ 是 prepack 从仓库根 skills/ 拷来的拷贝，
+# lib/ 是 tsc 编出来的产物。两者都不进 git（L2-6 断言：索引为空 + 目录树哈希与源一致）。
+packages/*/skills/
+packages/dsh-skill-github/lib/

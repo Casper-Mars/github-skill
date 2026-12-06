@@ -1,0 +1,121 @@
+name: smoke
+
+# L4 四宿主装载冒烟（方案 §8 L4、§11 V1）。
+#
+# 触发方式只有两种：
+#   - workflow_dispatch（手动）：随时可跑，可选 dsh 或 all；
+#   - schedule（nightly）：**只在默认分支（main）上生效** —— GitHub 只对默认分支的 schedule 触发。
+#     这个文件目前落在 feature/任务分支上，合入 main 之前 nightly 一次都不会跑；等 workflow
+#     出现在默认分支上之后，这条 cron 才开始真的每日触发。这一条写在这里是为了不让任何地方
+#     把"已配置"说成"已生效"。
+#
+# 不上 pull_request、也不设为必需检查：它依赖 runner 上真的装了 pin 版本的 dsh，
+# 装 dsh 这一步失败是环境信号而不是本仓代码信号，挂在每个 PR 上会把噪音当成回归。
+#
+# 退出码口径（run.sh / 本文件 / tests/smoke/README.md 三处一致）：
+#   0 = 通过          → job 成功
+#   2 = 未执行        → job 成功（缺 CLI / 版本与 pin 不符，**不是失败**），摘要里写明未执行
+#   1 = 失败          → job 失败，摘要里给首个失败点
+#   64/其他 = 参数或环境错误 → job 失败
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: '跑哪个宿主（dsh / all；all 会让另外三家记未执行、退出码 2，仍是成功）'
+        required: false
+        default: 'dsh'
+  schedule:
+    # nightly：每天 UTC 19:00（北京时间 03:00）。合入默认分支后才生效，见文件头。
+    - cron: '0 19 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smoke-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dsh-load-smoke:
+    name: DSH 装载冒烟（隔离 DSH_HOME）
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pin node（与 tests/smoke/hosts.json 的实测环境一致）
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+
+      - name: Pin pnpm（与 root package.json 的 packageManager 一致）
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+
+      - name: 护栏自测（删除前的白名单校验，不需要 dsh）
+        shell: bash
+        run: bash tests/smoke/selftest-guard.sh
+
+      # 版本号只从 hosts.json 读，别在这个文件里再复制一份，否则两边会漂。
+      - name: 安装 pin 版本的 dsh
+        shell: bash
+        run: |
+          pin=$(node -p 'require("./tests/smoke/hosts.json").hosts.dsh.pin')
+          echo "dsh pin = ${pin}"
+          npm install --global "@deepseek-ai/dsh@${pin}"
+          dsh --version
+        env:
+          npm_config_registry: https://registry.npmjs.org
+
+      - name: L4 装载冒烟（DSH 一段；另外三家 runner 上没有 CLI，记未执行）
+        id: smoke
+        shell: bash
+        env:
+          # 手动触发时可用 inputs.host 选 dsh 或 all；nightly 没有输入，走默认 dsh。
+          SMOKE_HOST: ${{ inputs.host || 'dsh' }}
+        run: |
+          status=0
+          bash tests/smoke/run.sh --host "${SMOKE_HOST:-dsh}" > smoke.stdout 2> smoke.stderr || status=$?
+          cat smoke.stderr >&2 || true
+          cat smoke.stdout
+          {
+            echo '### L4 装载冒烟'
+            echo ''
+            case "$status" in
+              0) echo '通过：本次请求的宿主全部「通过」' ;;
+              2) echo '未执行：有宿主缺 CLI 或版本与 pin 不符 —— 未执行不是失败，本次 job 记为成功' ;;
+              1) echo '失败，首个失败点：' ; echo '' ; echo '```' ; grep -m 1 '^FAIL\[' smoke.stderr || echo '（stderr 里没有 FAIL 行）' ; echo '```' ;;
+              *) echo "参数或环境错误，退出码 $status" ;;
+            esac
+            echo ''
+            echo '结论行：'
+            echo ''
+            echo '```'
+            grep '^结论\[' smoke.stdout || echo '（没有结论行）'
+            echo '```'
+            echo ''
+            echo '<details><summary>完整输出</summary>'
+            echo ''
+            echo '```'
+            cat smoke.stdout
+            echo '```'
+            echo ''
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+          case "$status" in
+            0|2) exit 0 ;;
+            *) exit "$status" ;;
+          esac
+
+      - name: 失败时收证据（隔离目录里的日志）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-smoke-artifacts
+          path: |
+            ${{ github.workspace }}/../.smoke/github-skill/artifacts/**
+            smoke.stdout
+            smoke.stderr
+          if-no-files-found: warn
+          retention-days: 7

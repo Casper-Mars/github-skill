@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# tests/scripts/stub/gh —— L3 场景矩阵用的假 gh：只回放 harness 事先准备好的响应文件，
+# 不联网、不调用真实 gh、不写任何系统路径。
+#
+# ⚠️ 危险面：本文件是测试替身，**禁止**安装 / 复制 / 软链到 /usr/bin、/usr/local/bin 等系统路径，
+#    也禁止把它 rename 成 gh 放进会被别人继承的 PATH 前段（本仓库曾发生 /usr/bin/gh 被测试脚本覆盖的事故）。
+#    它只由 tests/scripts/run.mts 通过「把 tests/scripts/stub 前置进 PATH」的方式使用。
+#
+# 协议（全部来自环境变量与 GS_STUB_DIR 里的响应文件）：
+#   GS_STUB_DIR        响应文件目录；缺失 / 文件缺项一律 exit 90 并报错，绝不静默成功
+#   GS_STUB_ARGV_LOG   argv 日志：每次调用追加一条记录（\037 分隔参数、\036 结束记录），
+#                      供 L3-6 只读断言按「子命令 + 端点 + 文档体」判定
+#
+# 响应文件（base 不带扩展名；可选 .err / .code 侧车文件）：
+#   gh-version                 gh --version       的 stdout
+#   auth-status                gh auth status
+#   api-rest                   gh api --include <REST 端点>
+#   api-graphql.<n> / api-graphql   gh api --include graphql 第 n 次调用（缺失回落 api-graphql）
+set -uo pipefail
+
+stub_dir=${GS_STUB_DIR:-}
+argv_log=${GS_STUB_ARGV_LOG:-}
+
+if [ -n "$argv_log" ]; then
+  record=""
+  sep=""
+  for arg in "$@"; do
+    record="$record$sep$arg"
+    sep=$'\037'
+  done
+  printf '%s\036' "$record" >>"$argv_log" 2>/dev/null || true
+fi
+
+die() {
+  printf 'stub-gh: %s\n' "$1" >&2
+  exit 90
+}
+
+# 回放一组响应：先 stderr 侧车，再 stdout 主体，最后按 .code 侧车决定退出码（缺省 0）
+replay() {
+  local base=$1
+  [ -f "$base" ] || die "缺少响应文件：$base"
+  if [ -f "$base.err" ]; then cat "$base.err" >&2 || true; fi
+  cat "$base" || die "读不出响应文件：$base"
+  if [ -f "$base.code" ]; then
+    local code
+    code=$(cat "$base.code" 2>/dev/null) || code=""
+    case "$code" in
+      '' | *[!0-9]*) die "响应文件 .code 不是整数：$base.code" ;;
+      *) exit "$code" ;;
+    esac
+  fi
+  exit 0
+}
+
+[ -n "$stub_dir" ] || die "GS_STUB_DIR 未设置：stub 无法判定要回放哪个场景"
+[ -d "$stub_dir" ] || die "GS_STUB_DIR 不是目录：$stub_dir"
+[ "$#" -gt 0 ] || die "没有参数：stub 无法判定要回放哪个场景"
+
+case "$1" in
+  --version | -v)
+    replay "$stub_dir/gh-version"
+    ;;
+  auth)
+    [ "${2:-}" = status ] || die "stub 只实现 auth status，收到：auth ${2:-<空>}"
+    replay "$stub_dir/auth-status"
+    ;;
+  api)
+    shift
+    endpoint=""
+    # 找出端点：跳过旗标与旗标的取值（-f / -F / -H / --header / --hostname …）
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -f | -F | --raw-field | --field | --header | -H | --hostname)
+          shift
+          if [ "$#" -gt 0 ]; then shift; fi
+          ;;
+        -*)
+          shift
+          ;;
+        *)
+          endpoint=$1
+          break
+          ;;
+      esac
+    done
+    [ -n "$endpoint" ] || die "gh api 调用里找不到端点，stub 无法判定响应"
+    if [ "$endpoint" = graphql ]; then
+      count_file="$stub_dir/api-graphql.count"
+      n=0
+      if [ -f "$count_file" ]; then
+        n=$(cat "$count_file" 2>/dev/null) || n=0
+      fi
+      case "$n" in
+        '' | *[!0-9]*) n=0 ;;
+      esac
+      n=$((n + 1))
+      printf '%s' "$n" >"$count_file" 2>/dev/null || true
+      if [ -f "$stub_dir/api-graphql.$n" ] || [ -f "$stub_dir/api-graphql.$n.code" ]; then
+        replay "$stub_dir/api-graphql.$n"
+      fi
+      replay "$stub_dir/api-graphql"
+    fi
+    replay "$stub_dir/api-rest"
+    ;;
+  *)
+    # 未实现 / 非只读子命令：argv 已记录，L3-6 会据此判失败；这里不执行任何真实动作
+    printf 'stub-gh: 未实现的子命令 %s（argv 已记录，只读断言会据此判失败）\n' "$1" >&2
+    exit 1
+    ;;
+esac

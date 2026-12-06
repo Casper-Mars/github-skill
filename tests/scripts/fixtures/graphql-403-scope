@@ -1,0 +1,6 @@
+HTTP/2.0 403 Forbidden
+X-RateLimit-Remaining: 4999
+X-RateLimit-Reset: 1767225600
+Content-Type: application/json
+
+{"message":"Resource not accessible by personal access token","documentation_url":"https://docs.github.com/graphql"}

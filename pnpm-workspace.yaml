@@ -1,0 +1,14 @@
+packages:
+  - "packages/*"
+
+# pnpm 11 在跑任何 script 前会先做依赖状态校验（verify-deps-before-run，默认 install），
+# 本仓库目前没有 dependencies 与 lockfile，校验会先触发一次 pnpm install；
+# 这里显式关掉，让 pnpm run lint / parity 直接跑脚本（CI 直接调用 node tools/*.mts，不经过 pnpm）。
+verifyDepsBeforeRun: false
+
+# 宿主共享实例不由本仓安装（技术方案 §4.4⑤：profile 不自动装 peer；包只声明
+# peerDependencies @deepseek-ai/dsh-skill / @deepseek-ai/cordis）。pnpm 默认 auto-install-peers=true
+# 会把 peer 当直接依赖去 registry 拉，而 @deepseek-ai/dsh-skill 的 latest 只有 0.0.1-rc.1、
+# 与 engines.dsh 的 ">=0.2.0 <0.3.0" 不交集，install 会直接 ERR_PNPM_NO_MATCHING_VERSION。
+# 关掉后本仓 install 只装 root devDependencies（typescript / @types/node），构建与 parity 都不需要宿主包。
+autoInstallPeers: false

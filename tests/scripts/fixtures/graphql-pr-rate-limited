@@ -1,0 +1,6 @@
+HTTP/2.0 200 OK
+X-RateLimit-Remaining: 0
+X-RateLimit-Reset: 1767225600
+Content-Type: application/json
+
+{"data":{"repository":null},"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded for this query"}]}

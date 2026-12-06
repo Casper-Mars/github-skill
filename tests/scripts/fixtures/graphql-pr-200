@@ -1,0 +1,6 @@
+HTTP/2.0 200 OK
+X-RateLimit-Remaining: 4999
+X-RateLimit-Reset: 1767225600
+Content-Type: application/json
+
+{"data":{"repository":{"nameWithOwner":"acme/demo","pullRequest":{"number":42,"title":"Add cache warmer","state":"OPEN","isDraft":false,"merged":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","baseRefName":"main","headRefName":"feat/cache-warmer","headRefOid":"1111111111111111111111111111111111111111","additions":25,"deletions":4,"changedFiles":2,"files":{"totalCount":2,"nodes":[{"path":"src/cache.ts","additions":20,"deletions":4,"changeType":"MODIFIED"},{"path":"src/warm.ts","additions":5,"deletions":0,"changeType":"ADDED"}]},"reviews":{"totalCount":1,"nodes":[{"author":{"login":"review-bot"},"state":"APPROVED","submittedAt":"2026-01-02T03:04:05Z"}]},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE","contexts":{"totalCount":2,"nodes":[{"__typename":"CheckRun","conclusion":"SUCCESS","status":"COMPLETED"},{"__typename":"CheckRun","conclusion":"FAILURE","status":"COMPLETED"}]}}}}]}}}}}

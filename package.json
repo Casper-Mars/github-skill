@@ -1,0 +1,17 @@
+{
+  "name": "github-skill",
+  "private": true,
+  "packageManager": "pnpm@11.7.0",
+  "scripts": {
+    "lint": "node tools/lint-skill.mts",
+    "parity": "node tools/check-parity.mts",
+    "typecheck": "tsc -p packages/dsh-skill-github/tsconfig.json --noEmit",
+    "build": "pnpm --filter @casper-mars/dsh-skill-github run prepack",
+    "verify:provider": "node packages/dsh-skill-github/scripts/verify-provider.mjs",
+    "test:scripts": "node tests/scripts/run.mts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "7.0.2"
+  }
+}
