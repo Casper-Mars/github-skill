@@ -4,7 +4,7 @@
 
 ## 版本下限
 
-**未核实**。插件 API 全部标注 experimental，没有公开的版本下限；需要在 L4 冒烟里 pin 一个实测版本（§11-V5）。L4 装载冒烟本轮未执行（§11-V1）。
+**未核实**。插件 API 全部标注 experimental，没有公开的版本下限（§11-V5）。
 
 ## 一条命令
 
@@ -25,10 +25,13 @@ bundle。仓库根有 `plugin.json`（Agent Plugins 1.0.0）；同时 `.claude-p
 
 仓库**不写** `openclaw.plugin.json`：它在探测顺序里排第 1，一旦存在就会切到原生插件路径（要求 `configSchema`、且关闭 bundle 自动映射），而我们需要的是 bundle 路径。
 
+v1 不上架 ClawHub，所以没有注册表侧的版本追踪，也没有 `skills update` 这条更新路径（§9.3）。
+
 ## 验证状态
 
 - 命令形态：取自 OpenClaw 插件文档。
 - 版本下限**未核实**；本机没有 `openclaw` CLI，安装**未执行**。
+- 卸载命令有文档依据（`--dry-run` / `--keep-files`），未实测。
 
 ## 同名技能覆盖时的表现
 
@@ -41,9 +44,4 @@ bundle。仓库根有 `plugin.json`（Agent Plugins 1.0.0）；同时 `.claude-p
 
 ## 回滚
 
-- 卸载：`openclaw plugins uninstall <id> [--dry-run] [--keep-files]` —— 文档有据，本轮未执行。
-
-## 未覆盖
-
-- L4 装载冒烟未执行（§11-V1）；版本下限未核实（§11-V5）。
-- v1 不上架 ClawHub，所以没有注册表侧的版本追踪，也没有 `skills update` 这条更新路径（见多宿主适配方案 §9.3）。
+- 卸载：`openclaw plugins uninstall <id> [--dry-run] [--keep-files]` —— 文档有据，未实测。

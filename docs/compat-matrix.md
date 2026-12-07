@@ -63,8 +63,8 @@
 
 ## 回滚入口
 
-- **DSH**：`dsh plugin --profile <name> remove @casper-mars/dsh-skill-github`（已实测：profile 清单与 `--dump-config` 都不再出现该层，技能目录里 `github` 的来源从 `npm-package` 退回 `user-agents`，用户级也没有时目录为空）；单宿主回退到旧版本用 `add @casper-mars/dsh-skill-github@<旧版本>`（命令形态已核实，本轮未执行）。
-- **Claude Code**：`claude plugin uninstall github-skill@casper-mars-github-skill --scope user`（文档已核实，本轮未执行）。
+- **DSH**：`dsh plugin --profile <name> remove @casper-mars/dsh-skill-github`（已实测：profile 清单与 `--dump-config` 都不再出现该层，技能目录里 `github` 的来源从 `npm-package` 退回 `user-agents`，用户级也没有时目录为空）；单宿主回退到旧版本用 `add @casper-mars/dsh-skill-github@<旧版本>`（命令形态已核实，未实测）。
+- **Claude Code**：`claude plugin uninstall github-skill@casper-mars-github-skill --scope user`（文档已核实，未实测）。
 - **Codex**：公开文档未见卸载子命令，未核实；走删掉 `~/.agents/skills/github` 软链，或在 `~/.codex/config.toml` 里 `enabled = false`。
-- **OpenClaw**：`openclaw plugins uninstall <id>`，可带 `--dry-run` / `--keep-files`（文档有据，本轮未执行）。
+- **OpenClaw**：`openclaw plugins uninstall <id>`，可带 `--dry-run` / `--keep-files`（文档有据，未实测）。
 - **全量中止**：删掉宿主里的 `github` 技能目录即可。技能只提供知识与只读脚本、不注册常驻服务，删除即完全回滚。

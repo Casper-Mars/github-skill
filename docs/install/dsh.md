@@ -27,8 +27,8 @@ npm 插件包。`package.json` 的 `dsh.bundle.patch` 指向 `./cordis.patch.yml
 ## 验证状态
 
 - 命令形态已核实：本机 `dsh plugin --help` 显示会转发到 pnpm。
-- 装载**未执行**：npm 上还没有发布该包；L4 四宿主装载冒烟未执行（多宿主适配方案 §11-V1）。
-- `@casper-mars` 这个 scope 在该 npm 账号下是否可用**未核实**（§11-V9），发布前必须先验。
+- npm 来源的装载**未执行**：包还没有发布，本机实测走的是本地 tgz。四宿主冒烟只跑过 DSH。
+- `@casper-mars` 这个 scope 在该 npm 账号下是否可用**未核实**（§11-V9）。发包前先确认这一条，否则会卡在最后一步。
 
 ## 同名技能覆盖时的表现
 
@@ -37,7 +37,7 @@ DSH 的判据是 candidate `rank` 小者胜，同 rank 再看 provider 注册顺
 - 项目级 `.dsh/skills`(100) 与 `.agents/skills`(200) 压过包；
 - 包（250）压 `$DSH_HOME/skills`(400)、`~/.agents/skills`(500) 与 `bundled`(600)。
 
-按这个设计，开发期在仓库里改内容应当立即可见；装包的用户不会被一份陈旧的 `~/.agents/skills/github` 盖住。反过来的代价是"故意在用户级放同名覆盖"对包用户不成立。rank 250 的实际落点依赖 L4 实测，本轮未执行。
+按这个设计，开发期在仓库里改内容应当立即可见；装包的用户不会被一份陈旧的 `~/.agents/skills/github` 盖住。反过来的代价是"故意在用户级放同名覆盖"对包用户不成立。rank 250 的实际落点未经 L4 实测。
 
 ## 能力不足时的降级
 
@@ -46,11 +46,5 @@ DSH 的判据是 candidate `rank` 小者胜，同 rank 再看 provider 注册顺
 
 ## 回滚
 
-- 回退到旧版本：`dsh plugin --profile web add @casper-mars/dsh-skill-github@<旧版本>` —— 命令形态已核实（转发 pnpm，支持 `pkg@version`），本轮未执行。
-- 卸载：`dsh plugin --profile web remove @casper-mars/dsh-skill-github` —— 命令形态已核实（转发 `remove`），本轮未执行。
-
-## 未覆盖
-
-- L4 装载冒烟未执行（§11-V1）：装完之后技能是否出现在 DSH 技能列表里、`description` 能否被命中，都还没有实测证据。
-- 0.2.0 以下的行为未验证。
-- 包尚未发布，上面这条命令在当前 npm 上还拉不到真实包。
+- 回退到旧版本：`dsh plugin --profile web add @casper-mars/dsh-skill-github@<旧版本>` —— 命令形态已核实（转发 pnpm，支持 `pkg@version`），未实测。
+- 卸载：`dsh plugin --profile web remove @casper-mars/dsh-skill-github` —— 命令形态已核实（转发 `remove`），未实测。
