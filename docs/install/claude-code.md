@@ -25,6 +25,9 @@ claude plugin install github-skill --marketplace Casper-Mars/github-skill
 
 - 命令形态已核实：官方 install 文档标注这条 shell 单步形式需要 v2.1.292 或更高。
 - 安装**未执行**：本机没有 `claude` CLI。
+- 卸载命令只核实过文档，未实测。
+- 清单里的未知顶层键会被静默剥离——配错了插件"看着能装"，所以键白名单必须由 CI 拦（L2-4），不能指望宿主报错。
+- `claude plugin validate` 能否在 CI 无头运行，未核实。
 
 ## 同名技能覆盖时的表现
 
@@ -37,9 +40,4 @@ Claude 按来源决定 `/name` 实际跑哪一份，比较时忽略大小写与�
 
 ## 回滚
 
-- 卸载：`claude plugin uninstall github-skill@casper-mars-github-skill --scope user`（`--scope` 可选 `user` / `project` / `local`）—— 文档已核实，本轮未执行。
-
-## 未覆盖
-
-- L4 装载冒烟未执行（§11-V1）；卸载路径同样只在文档层面核实过，本轮未执行。
-- 清单里的未知顶层键会被静默剥离——配错了插件"看着能装"。所以键白名单必须由 CI 拦，不能指望宿主报错；`claude plugin validate` 能否在 CI 无头运行未核实（§11-V7）。
+- 卸载：`claude plugin uninstall github-skill@casper-mars-github-skill --scope user`（`--scope` 可选 `user` / `project` / `local`）—— 文档已核实，未实测。
