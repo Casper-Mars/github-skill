@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "github-skill",
   "version": "0.1.0",
-  "description": "PR review, issue triage, release workflows. Use when asked to review a pull request, triage or label issues, or cut and publish a release with git and gh.",
+  "description": "PR review, issue triage, writing PRs and replies. Use when asked to review a PR, triage or label issues, write a PR or reply, or release with git and gh.",
   "author": {
     "name": "Casper-Mars"
   },

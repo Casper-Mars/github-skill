@@ -40,7 +40,7 @@ Codex 同名不合并，两个都可能出现在选择器里。已经用别的�
 ## 能力不足时的降级
 
 - **Windows 原生 shell 不适用**：软链与 bash 脚本在 Windows 原生 shell 下不适用，退路是 `cp -R ~/src/github-skill/skills/github ~/.agents/skills/github`，代价是失去自动更新（Windows 情形本身未核实，§11-V4）。
-- **`gh` 未安装 / `gh` 未认证**：技能脚本目前尚未实现（`skills/github/scripts/` 只有占位文件），预检按手工执行 `git --version`、`gh --version`、`gh auth status` 走。缺 `gh` 时只能读本地 git 信息，远端 PR / issue 读不到，结论要说明因此不完整。
+- **`gh` 缺、未登录或 scope 不足**：跑 `scripts/preflight.sh` 取退出码，逐码处置见 `skills/github/SKILL.md` 的失败处置表。缺 `gh` 时只能读本地 git 信息，远端 PR / issue 读不到，结论要说明因此不完整；不引导用户把 token 贴进对话。
 
 ## 回滚
 

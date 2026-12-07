@@ -4,7 +4,7 @@
 
 ## 版本下限
 
-**`>=0.2.0`**。这个下限是插件包的设计要求：包内 `engines.dsh` 应声明 `">=0.2.0 <0.3.0"`（多宿主适配方案 §4.4⑤）。**该字段当前尚未落地**——`packages/dsh-skill-github/package.json` 现在只有 `name` 与 `version`，`engines` / `dsh` 两项由后续包清单卡补齐。本机 `0.2.2-rc.5` 实测 `dsh plugin` 存在，并把剩余参数转发给 profile 目录里的 pnpm；**0.2.0 以下未验证**。
+**`>=0.2.0`**。`packages/dsh-skill-github/package.json` 已声明 `engines.dsh = ">=0.2.0 <0.3.0"`（多宿主适配方案 §4.4⑤）。本机 `0.2.2-rc.5` 实测 `dsh plugin` 存在，并把剩余参数转发给 profile 目录里的 pnpm；**0.2.0 以下未验证**。
 
 ## 一条命令
 
@@ -20,11 +20,9 @@ dsh plugin --profile web add @casper-mars/dsh-skill-github
 
 ## 装完是什么形态
 
-设计要求是 npm 插件包，包内声明 `dsh.bundle.patch` 指向 `./cordis.patch.yml` 来激活层——缺这条声明，包装得上但不激活任何层。
+npm 插件包。`package.json` 的 `dsh.bundle.patch` 指向 `./cordis.patch.yml`，dsh 装包后按序应用这一层，把包内 skill provider 插进 profile——缺这条声明，包装得上但不激活任何技能层。provider 代码在 `src/index.ts`，通过 `ctx.skills.registerProvider` 注册。
 
-**这几点当前都尚未落地**：`packages/dsh-skill-github/` 下现在只有 `package.json`，还没有 `dsh` 字段、`cordis.patch.yml`、provider 代码与 prepack 脚本，也没有包内 `skills/` 目录；这些由后续包实现卡补齐。
-
-技能内容的唯一来源是仓库根的 `skills/github/SKILL.md`；包内 `skills/` 设计上由 prepack 从仓库根拷贝生成、不进 git（同样尚未落地）。
+技能内容的唯一来源是仓库根的 `skills/github/SKILL.md`；包内 `skills/` 由 `scripts/prepack.mjs` 从仓库根拷贝生成，`lib/` 由 tsc 产出，两者都不进 git（L2-6 断言：索引为空 + 目录树哈希与源一致）。
 
 ## 验证状态
 
@@ -34,7 +32,7 @@ dsh plugin --profile web add @casper-mars/dsh-skill-github
 
 ## 同名技能覆盖时的表现
 
-DSH 的判据是 candidate `rank` 小者胜，同 rank 再看 provider 注册顺序。设计要求包内 provider 取 `rank = 250`（provider 代码尚未落地），届时：
+DSH 的判据是 candidate `rank` 小者胜，同 rank 再看 provider 注册顺序。包内 provider 取 `rank = 250`（`src/index.ts` 的 `PROVIDER_RANK`），因此：
 
 - 项目级 `.dsh/skills`(100) 与 `.agents/skills`(200) 压过包；
 - 包（250）压 `$DSH_HOME/skills`(400)、`~/.agents/skills`(500) 与 `bundled`(600)。
@@ -43,7 +41,7 @@ DSH 的判据是 candidate `rank` 小者胜，同 rank 再看 provider 注册顺
 
 ## 能力不足时的降级
 
-- **`gh` 未安装 / `gh` 未认证**：技能脚本目前尚未实现（`skills/github/scripts/` 只有占位文件），预检按手工执行 `git --version`、`gh --version`、`gh auth status` 走。缺 `gh` 时本宿主只能读本地 git 信息，远端 PR / issue 读不到，结论要说明因此不完整；不要引导用户把 token 贴进对话。
+- **`gh` 缺、未登录或 scope 不足**：跑 `scripts/preflight.sh` 取退出码，逐码处置见 `skills/github/SKILL.md` 的失败处置表。缺 `gh` 时本宿主只能读本地 git 信息，远端 PR / issue 读不到，结论要说明因此不完整；不要引导用户把 token 贴进对话。
 - **Windows 原生 shell 不适用**：技能脚本依赖 bash，Windows 原生 shell 下的行为未核实（§11-V4）。
 
 ## 回滚
