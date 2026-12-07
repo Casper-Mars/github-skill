@@ -1,11 +1,6 @@
 # comment-writing：判定类与回应类文案
 
-## 这份文件负责什么
-
-- 负责**操作层**：在哪写、行级还是汇总、要不要 @ 人、用哪条命令。
-- 不负责措辞。每一句话都要过 `references/voice-shared.md` 的九条自检。
-- 判定类（对别人的东西下结论）和回应类（对别人的话作答）差别很大，分开放。
-- 提案类（issue 描述、PR 描述、commit）在 `references/pr-authoring.md`。
+判定类（对别人的东西下结论）与回应类（对别人的话作答）的操作层：在哪写、行级还是汇总、要不要 @ 人、用哪条命令。措辞交给 `references/voice-shared.md` 与身份那份；提案类在 `references/pr-authoring.md`。
 
 ## 判定类
 
@@ -135,7 +130,4 @@ gh issue close <编号> --reason "not planned" --comment "<理由>"
 
 ## 发出去之前
 
-1. 对照 `references/voice-shared.md` 的九条自检逐条过。
-2. 确认这条评论是**一条**，不是三件事揉在一起。
-3. 确认没有在公开场合写出凭据、内部地址、未公开的容量数据。
-4. 把全文交给宿主审批，人确认后再执行命令。
+过 `references/voice-shared.md` 的九条自检；确认这条是**一条**评论而不是三件事揉在一起；确认没写出凭据、内部地址、未公开容量数据。然后把全文交给宿主审批。

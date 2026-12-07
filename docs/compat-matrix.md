@@ -59,7 +59,7 @@
 
 ## 能力降级
 
-四条路径都依赖 `git` / `gh` / `jq`。`gh` 未安装或 `gh` 未认证时，四个宿主都只能读本地 git 信息，远端 PR / issue 读不到，结论要说明因此不完整；技能脚本目前尚未实现（`skills/github/scripts/` 只有占位文件），预检按手工执行 `git --version`、`gh --version`、`gh auth status` 走。Windows 原生 shell 下 bash 脚本与软链是否可用未核实（§11-V4）。
+四条路径都依赖 `git` / `gh` / `jq`。`gh` 或 `jq` 缺失、`gh` 未登录、scope 不足时，四个宿主都只能读本地 git 信息，远端 PR / issue 读不到，结论要说明因此不完整；预检跑 `scripts/preflight.sh`，逐码处置见 `skills/github/SKILL.md` 的失败处置表。Windows 原生 shell 下 bash 脚本与软链是否可用未核实（§11-V4）。
 
 ## 回滚入口
 

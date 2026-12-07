@@ -1,10 +1,6 @@
 # pr-authoring：提案类文案的写法
 
-## 这份文件负责什么
-
-- 负责**操作层**：在哪写、写之前要确认什么、用哪条命令、结构骨架是什么。
-- 不负责措辞。写出去的每一句话都要过 `references/voice-shared.md` 的九条自检，身份差异看 `references/voice-maintainer.md` 或 `references/voice-contributor.md`。
-- 覆盖三件提案：issue 描述、PR 标题与描述、commit message。判定类与回应类在 `references/comment-writing.md`。
+提案类文案的操作层：在哪写、写之前确认什么、用哪条命令、结构骨架。措辞交给 `references/voice-shared.md` 与身份那份；判定类与回应类在 `references/comment-writing.md`。
 
 ## 通用前提
 
@@ -131,6 +127,4 @@ gh pr edit <编号> --body-file <正文文件>
 
 ## 发出去之前
 
-1. 对照 `references/voice-shared.md` 的九条自检逐条过。
-2. 标题和正文读一遍：有没有在复述对方已经说过的、有没有没验证就下的结论。
-3. 把全文交给宿主审批，人确认后再执行命令。
+过 `references/voice-shared.md` 的九条自检，再把全文交给宿主审批。两者都不能省。
