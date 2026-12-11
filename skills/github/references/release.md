@@ -30,6 +30,8 @@ node tests/scripts/run.mts
 
 判据是**别人装上去会不会有行为变化**，不是改了多少行。
 
+预发布（`v<版本>-rc.1` 这类带后缀的 tag）不走这张表：版本号仍按上表选，只是正式发布前先试发一次；打带 `-` 后缀的 tag 时 `.github/workflows/release.yml` 会自动给 release 加 `--prerelease`。
+
 ## changelog 分组
 
 ```
@@ -46,12 +48,12 @@ node tests/scripts/run.mts
 ```
 git tag -a v<版本> -m "v<版本>"
 git push origin v<版本>
-gh release create v<版本> --title "v<版本>" --notes-file <changelog 文件>
+gh release create v<版本> --verify-tag --title "v<版本>" --notes-file docs/release-notes/<tag>.md
 ```
 
 notes 文件固定在 `docs/release-notes/<tag>.md`：`--notes-file` 读的就是它，缺这个文件时发布那一步直接失败。
 发布步骤已由 `.github/workflows/release.yml` 执行（push `v*` tag 触发；三道闸 + 打包 + 来源校验都在里面）。
-上面三条命令是手动补发的等价写法（`--verify-tag` 校 tag 存在），tag 已推但 release 没发成时用。
+上面三条里只有第三条是补发写法（`--verify-tag` 校远端已有该 tag），tag 已推但 release 没发成时用它；前两条是打 tag 与推 tag，不适用于「tag 不动」的补发场景。
 
 DSH 渠道还要发 npm 包（`packages/dsh-skill-github`）；在包发布之前，DSH 的安装命令跑不通，changelog 里要写明这一点，不要让人照着装。
 

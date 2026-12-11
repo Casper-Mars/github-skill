@@ -9,16 +9,19 @@ name: release
 #      提交的 tag 上」；能打 tag 的人任何功能分支的 v* tag 也不该能过闸；
 #   3. pnpm install --frozen-lockfile 后 pnpm --filter @casper-mars/dsh-skill-github pack 出 tgz
 #      （prepack 同时生成 lib/ 与包内 skills/），tgz 文件名必须含根 plugin.json 的 version；
-#   4. 再跑一次 `node tools/check-parity.mts --require-generated --tag "<tag>"`：tag ↔ 三处清单 version
+#   4. 产物内容自检：tgz 里 package/package.json、cordis.patch.yml、lib/index.js、skills/github/SKILL.md
+#      四个关键路径必须都在（与 packages/dsh-skill-github/package.json 的 files 对应）；
+#   5. 再跑一次 `node tools/check-parity.mts --require-generated --tag "<tag>"`：tag ↔ 三处清单 version
 #      这条 L2-2 断言只在 release 场景才有意义（ci.yml 的 l2 job 不传 --tag，PR / push 场景自动跳过），
 #      所以在本文件里收紧，非 0 即停，不进 release；
-#   5. notes 走 --notes-file（缺省 docs/release-notes/<tag>.md）：文件不存在直接失败，不退回自动生成的
+#   6. notes 走 --notes-file（缺省 docs/release-notes/<tag>.md）：文件不存在直接失败，不退回自动生成的
 #      commit 列表（release.md：写用户会感知到什么，不写 commit 列表）；
-#   6. dry_run（workflow_dispatch 专属，默认 true）只把 tgz 作为 workflow artifact 上传：不建 release、
+#   7. dry_run（workflow_dispatch 专属，默认 true）只把 tgz 作为 workflow artifact 上传：不建 release、
 #      不要求 tag 已存在、不碰任何远端写（不改仓库远端：无 push、无 gh release）；真实路径才
 #      `gh release create <tag> --verify-tag --notes-file`（预发布 tag 另加 `--prerelease`）。
 #      演练不覆盖需要真 tag 的三条断言：tag 是否存在、tag 是否指向本次构建提交、tag 是否在 main 上；
-#      而「tag 与三处清单 version 不一致」由 parity 在这条路径上照常拦下，所以演练全绿不等于整条发布线全绿。
+#      而「tag 与三处清单 version 不一致」由 parity 在这条路径上照常拦下（前提是显式给了 tag：dispatch 留空时
+#      tag 由 version 推导出来，这条断言不可能失败），所以演练全绿不等于整条发布线全绿。
 #
 # 注意：workflow_dispatch 的入口只认默认分支上的 workflow 文件 —— 本文件合入 main 之前，
 # 它只会被 push v* tag 触发，UI 里的「Run workflow」按钮不会出现（同 smoke.yml 的 schedule 说明）。
@@ -26,9 +29,10 @@ name: release
 # 部分失败的收敛（口径同 skills/github/references/release.md「部分失败的收敛」，本文件不另立一套）：
 #   - notes 写错            → `gh release edit <tag> --notes-file docs/release-notes/<tag>.md`（不删了重发，避免空窗）
 #   - tag 版本号打错        → 打一个新的正确版本（已有人装，旧版本不动）
-#   - tag 推了但 release 没发成 → 补发：`gh workflow run release.yml --ref <tag>`（checkout 该 tag 后再发布），
-#     或按本文件头用 `gh release create <tag> <tgz> --verify-tag --notes-file docs/release-notes/<tag>.md`；
-#     **不要移动已推的 tag**（它已经在别人手里了）
+#   - tag 推了但 release 没发成 → 补发：`gh workflow run release.yml --ref <tag> -f dry_run=false`
+#     （dispatch 默认 dry_run=true，不传这个参数只会再演练一次），或按本文件头用
+#     `gh release create <tag> <tgz> --verify-tag --notes-file docs/release-notes/<tag>.md`；
+#     两条路都是「tag 不动」的补发；**不要移动已推的 tag**（它已经在别人手里了）
 #   - 已发布版本有问题      → revert 后打新补丁版本
 # 通用原则：已推出去的 tag 和已发布的版本不撤，只往前补。
 #
@@ -153,7 +157,8 @@ jobs:
           tag_commit=$(git rev-parse "${tag_ref}^{commit}")
           if [ "${head_commit}" != "${tag_commit}" ]; then
             echo "构建提交与 tag 提交不一致：HEAD=${head_commit}，${TAG}=${tag_commit}" >&2
-            echo "手动补发请用 gh workflow run release.yml --ref ${TAG}（checkout 该 tag 后再发布），" >&2
+            echo "手动补发请用 gh workflow run release.yml --ref ${TAG} -f dry_run=false（checkout 该 tag 后再发布；" >&2
+            echo "dispatch 默认 dry_run=true，不传 -f dry_run=false 只会再演练一次），" >&2
             echo "或按文件头用 gh release create ${TAG} --verify-tag --notes-file ... 补发；不要移动已推的 tag" >&2
             exit 1
           fi
@@ -240,7 +245,9 @@ jobs:
           set -euo pipefail
           # 只允许仓库内 docs/release-notes/ 下的文件：dispatch 可以传任意路径，
           # 不加这条限制就能把 .git/config、/etc/passwd 之类当 notes 发到 release 页面上。
-          # 路径归一化不用 realpath（Ubuntu 与 alpine 的参数支持不一致），走 cd + pwd -P + readlink -f。
+          # 路径归一化按 runner 实际环境写：runner 固定 ubuntu（GNU coreutils），本地容器是 alpine/busybox，
+          # 两边 realpath 的参数支持不一致（busybox 没有 -m），所以不用它；cd + pwd -P 与 readlink -f 两边都验过。
+          # 注意 readlink -f 本身也是 GNU 语义，换了非 GNU 的宿主要重验。
           root=$(pwd -P)
           case "${NOTES_FILE}" in
             /*) abs="${NOTES_FILE}" ;;
@@ -302,13 +309,15 @@ jobs:
           api_out=$(gh api -i "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>&1)
           api_status=$?
           set -e
-          # 纯 bash 取状态码（不经管道，避免 pipefail 下 awk 提前退出把这一步判成失败）
-          first_line="${api_out%%$'\n'*}"
+          # 在整个输出里找第一个 HTTP 状态行：2>&1 会把 stderr 一并捕获，只看首行遇到前置 warning
+          # 或输出顺序变化就会把正常 404 误判成查询失败。纯 bash 正则，不经管道（避免 pipefail 下
+          # 管道下游提前退出把这一步判成失败）。
           http_code=""
-          if [[ "${first_line}" =~ ^HTTP/[0-9.]+[[:space:]]+([0-9]{3}) ]]; then
+          if [[ "${api_out}" =~ HTTP/[0-9.]+[[:space:]]+([0-9]{3}) ]]; then
             http_code="${BASH_REMATCH[1]}"
           fi
-          if [ "${api_status}" -eq 0 ]; then
+          # 三分支：200（或 gh 退出码 0）= 已存在；404 = 不存在，继续建；其他 / 没抓到状态码 = 查询失败。
+          if [ "${api_status}" -eq 0 ] || [ "${http_code}" = "200" ]; then
             echo "同名 release 已存在：${TAG}；本 workflow 不覆盖已有 release" >&2
             echo "notes 写错按 release.md 用 gh release edit 改，不删了重发" >&2
             exit 1
