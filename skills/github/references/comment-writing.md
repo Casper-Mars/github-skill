@@ -130,4 +130,4 @@ gh issue close <编号> --reason "not planned" --comment "<理由>"
 
 ## 发出去之前
 
-过 `references/voice-shared.md` 的九条自检；确认这条是**一条**评论而不是三件事揉在一起；确认没写出凭据、内部地址、未公开容量数据。然后把全文交给宿主审批。
+过 `references/voice-shared.md` 的十条自检；确认这条是**一条**评论而不是三件事揉在一起；确认没写出凭据、内部地址、未公开容量数据。然后把全文交给宿主审批。
