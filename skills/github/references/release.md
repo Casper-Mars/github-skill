@@ -30,7 +30,7 @@ node tests/scripts/run.mts
 
 判据是**别人装上去会不会有行为变化**，不是改了多少行。
 
-预发布（`v<版本>-rc.1` 这类带后缀的 tag）不走这张表：版本号仍按上表选，只是正式发布前先试发一次；打带 `-` 后缀的 tag 时 `.github/workflows/release.yml` 会自动给 release 加 `--prerelease`。
+预发布（`v<版本>-rc.1` 这类带后缀的 tag）仍按上表选版本号，只是正式发布前先试发一次；打带 `-` 后缀的 tag 时 `.github/workflows/release.yml` 会自动给 release 加 `--prerelease`。
 
 ## changelog 分组
 
