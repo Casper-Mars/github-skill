@@ -9,7 +9,11 @@ name: ci
 # l1 job 保持轻量：只跑内容规约，不装依赖。
 on:
   push:
+    # 只在推分支时跑；tag 推送由 release.yml 负责，别让 tag 把三道闸再跑一遍。
+    branches: ['**']
   pull_request:
+  # release.yml 复用本文件的三道闸（needs 依赖它），不复制步骤。
+  workflow_call:
 
 permissions:
   contents: read
