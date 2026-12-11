@@ -1,0 +1,203 @@
+name: release
+
+# 打 tag 建 GitHub Release（push v* tag 触发；也可 workflow_dispatch 手动演练）。
+#
+# 顺序写死，任何一步红都在建 release 之前停住：
+#   1. needs: ci —— 直接复用 ci.yml 的三道闸（L1 内容规约 / L2 清单 parity / L3 脚本测试），不复制步骤；
+#   2. pnpm install --frozen-lockfile 后 pnpm --filter @casper-mars/dsh-skill-github pack 出 tgz
+#      （prepack 同时生成 lib/ 与包内 skills/），tgz 文件名必须含根 plugin.json 的 version；
+#   3. 再跑一次 `node tools/check-parity.mts --require-generated --tag "<tag>"`：tag ↔ 三处清单 version
+#      这条 L2-2 断言只在 release 场景才有意义（ci.yml 的 l2 job 不传 --tag，PR / push 场景自动跳过），
+#      所以在本文件里收紧，非 0 即停，不进 release；
+#   4. dry_run=true（只能 workflow_dispatch）只把 tgz 作为 workflow artifact 上传：不建 release，
+#      也不要求 tag 已存在；真实路径才会 `gh release create <tag> --verify-tag`，
+#      tag 不存在（--verify-tag 拦）、同名 release 已存在（下面的前置检查拦）都失败，不覆盖。
+#
+# 回滚（本仓从未往 npm registry 发布过：@casper-mars/dsh-skill-github 一次 publish 都没有，
+# 也就不存在"从 registry 装到 0.1.1 的用户"，删掉 release 与 tag 不影响任何已安装的人）：
+#   gh release delete <tag> --yes
+#   git push origin --delete <tag>
+# 两步只删远端记录，不碰任何已合并的提交；要重发同一版本，重打同名 tag 或再手动跑一次即可。
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 tag（形如 v0.1.1）。留空时用根 plugin.json 的 version 推导 v<version>'
+        required: false
+        default: ''
+      dry_run:
+        description: '只演练：只把 tgz 作为 workflow artifact 上传，不建 release，也不要求 tag 已存在'
+        type: boolean
+        default: false
+
+# 默认只读；只有真正创建 release 的 job 才提到 contents: write。
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: 三道闸（复用 ci.yml）
+    # 复用现有三道闸，不复制步骤：ci.yml 的 on 里已加 workflow_call。
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  release:
+    name: 打包并发布 GitHub Release
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # 创建 release 需要写权限，所以只在这个 job 上提到 write（文件级默认仍是 read）。
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pin node（与 ci.yml 一致；该版本原生执行 .mts，不需要 build 步骤与额外 loader）
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+
+      - name: Pin pnpm（与 root package.json 的 packageManager 一致，防止换版本重写 lockfile）
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+
+      - name: 解析 tag（push 用被推的 tag；dispatch 留空则用根 plugin.json 的 version 推导 v<version>）
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG}"
+          if [ -z "${tag}" ] && [ "${EVENT_NAME}" = "push" ]; then
+            tag="${REF_NAME}"
+          fi
+          if [ -z "${tag}" ]; then
+            tag="v$(node -p 'require("./plugin.json").version')"
+            echo "dispatch 未给 tag，按根 plugin.json 推导：${tag}"
+          fi
+          case "${tag}" in
+            v*) ;;
+            *)
+              echo "tag 必须以 v 开头（形如 v0.1.1），收到：${tag}" >&2
+              exit 1
+              ;;
+          esac
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: 安装依赖（--frozen-lockfile：验证过程不改锁文件）
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: 打包 tgz（prepack 生成 lib/ 与包内 skills/；tgz 文件名必须含 version）
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./plugin.json").version')
+          pack_dir="${RUNNER_TEMP}/release-pack"
+          rm -rf "${pack_dir}"
+          mkdir -p "${pack_dir}"
+          pnpm --filter @casper-mars/dsh-skill-github pack --pack-destination "${pack_dir}"
+          shopt -s nullglob
+          tarballs=("${pack_dir}"/*.tgz)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "期望恰好一个 tgz，实际 ${#tarballs[@]} 个：${tarballs[*]:-（无）}" >&2
+            exit 1
+          fi
+          tgz="${tarballs[0]}"
+          case "$(basename "${tgz}")" in
+            *"${version}"*)
+              echo "tgz 文件名含 version ${version}：$(basename "${tgz}")"
+              ;;
+            *)
+              echo "tgz 文件名不含 version ${version}：${tgz}" >&2
+              exit 1
+              ;;
+          esac
+          {
+            echo "tgz=${tgz}"
+            echo "version=${version}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 产物内容自检（release 资产的四个关键路径必须都在 tgz 里）
+        shell: bash
+        env:
+          TGZ: ${{ steps.pack.outputs.tgz }}
+        run: |
+          set -euo pipefail
+          entries=$(tar -tzf "${TGZ}")
+          for path in \
+            package/package.json \
+            package/cordis.patch.yml \
+            package/lib/index.js \
+            package/skills/github/SKILL.md
+          do
+            grep -qx "${path}" <<< "${entries}" || {
+              echo "tgz 里缺 ${path}" >&2
+              exit 1
+            }
+            echo "OK ${path}"
+          done
+
+      - name: L2 tag 对齐（tag ↔ 三处清单 version；非 0 即停，不建 release）
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: node tools/check-parity.mts --require-generated --tag "${TAG}"
+
+      - name: 演练：只把 tgz 作为 workflow artifact 上传（不建 release，不要求 tag 已存在）
+        if: ${{ inputs.dry_run == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-tgz
+          path: ${{ steps.pack.outputs.tgz }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: 发布 GitHub Release（tag 不存在或同名 release 已存在即失败，不覆盖）
+        if: ${{ inputs.dry_run != true }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          TGZ: ${{ steps.pack.outputs.tgz }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "同名 release 已存在：${TAG}；本 workflow 不覆盖已有 release" >&2
+            echo "要重发请先按文件头的回滚步骤删除：gh release delete ${TAG} --yes" >&2
+            exit 1
+          fi
+          # --verify-tag：tag 不存在就中止（不回退成自动建 tag，避免发错版本）。
+          gh release create "${TAG}" "${TGZ}" --verify-tag --title "${TAG}" --generate-notes
+          {
+            echo '### GitHub Release'
+            echo ''
+            echo "- tag：${TAG}"
+            echo "- 资产：$(basename "${TGZ}")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 演练结论进摘要
+        if: ${{ inputs.dry_run == true }}
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          TGZ: ${{ steps.pack.outputs.tgz }}
+        run: |
+          {
+            echo '### 演练（dry_run=true，未建 release）'
+            echo ''
+            echo "- 目标 tag：${TAG}（未校验远端 tag 是否存在）"
+            echo "- 资产：$(basename "${TGZ}")，已作为 workflow artifact release-tgz 上传"
+          } >> "$GITHUB_STEP_SUMMARY"

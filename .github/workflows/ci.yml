@@ -10,6 +10,8 @@ name: ci
 on:
   push:
   pull_request:
+  # release.yml 复用本文件的三道闸（needs 依赖它），不复制步骤。
+  workflow_call:
 
 permissions:
   contents: read
