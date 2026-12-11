@@ -49,6 +49,10 @@ git push origin v<版本>
 gh release create v<版本> --title "v<版本>" --notes-file <changelog 文件>
 ```
 
+notes 文件固定在 `docs/release-notes/<tag>.md`：`--notes-file` 读的就是它，缺这个文件时发布那一步直接失败。
+发布步骤已由 `.github/workflows/release.yml` 执行（push `v*` tag 触发；三道闸 + 打包 + 来源校验都在里面）。
+上面三条命令是手动补发的等价写法（`--verify-tag` 校 tag 存在），tag 已推但 release 没发成时用。
+
 DSH 渠道还要发 npm 包（`packages/dsh-skill-github`）；在包发布之前，DSH 的安装命令跑不通，changelog 里要写明这一点，不要让人照着装。
 
 ## 发布后核对

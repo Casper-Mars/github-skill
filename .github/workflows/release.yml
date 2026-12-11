@@ -15,7 +15,10 @@ name: release
 #   5. notes 走 --notes-file（缺省 docs/release-notes/<tag>.md）：文件不存在直接失败，不退回自动生成的
 #      commit 列表（release.md：写用户会感知到什么，不写 commit 列表）；
 #   6. dry_run（workflow_dispatch 专属，默认 true）只把 tgz 作为 workflow artifact 上传：不建 release、
-#      不要求 tag 已存在、不碰任何远端写；真实路径才 `gh release create <tag> --verify-tag --notes-file`。
+#      不要求 tag 已存在、不碰任何远端写（不改仓库远端：无 push、无 gh release）；真实路径才
+#      `gh release create <tag> --verify-tag --notes-file`（预发布 tag 另加 `--prerelease`）。
+#      演练不覆盖需要真 tag 的三条断言：tag 是否存在、tag 是否指向本次构建提交、tag 是否在 main 上；
+#      而「tag 与三处清单 version 不一致」由 parity 在这条路径上照常拦下，所以演练全绿不等于整条发布线全绿。
 #
 # 注意：workflow_dispatch 的入口只认默认分支上的 workflow 文件 —— 本文件合入 main 之前，
 # 它只会被 push v* tag 触发，UI 里的「Run workflow」按钮不会出现（同 smoke.yml 的 schedule 说明）。
@@ -23,7 +26,9 @@ name: release
 # 部分失败的收敛（口径同 skills/github/references/release.md「部分失败的收敛」，本文件不另立一套）：
 #   - notes 写错            → `gh release edit <tag> --notes-file docs/release-notes/<tag>.md`（不删了重发，避免空窗）
 #   - tag 版本号打错        → 打一个新的正确版本（已有人装，旧版本不动）
-#   - tag 推了但 release 没发成 → 补发 `gh release create`，tag 不动
+#   - tag 推了但 release 没发成 → 补发：`gh workflow run release.yml --ref <tag>`（checkout 该 tag 后再发布），
+#     或按本文件头用 `gh release create <tag> <tgz> --verify-tag --notes-file docs/release-notes/<tag>.md`；
+#     **不要移动已推的 tag**（它已经在别人手里了）
 #   - 已发布版本有问题      → revert 后打新补丁版本
 # 通用原则：已推出去的 tag 和已发布的版本不撤，只往前补。
 #
@@ -43,7 +48,7 @@ on:
         required: false
         default: ''
       dry_run:
-        description: '只演练（默认）：只把 tgz 作为 workflow artifact 上传，不建 release、不要求 tag 已存在'
+        description: '只演练（默认）：只打包装包并上传 artifact，不建 release、不要求 tag 已存在；不覆盖 tag 是否存在/指向/main 三条断言'
         type: boolean
         default: true
 
@@ -137,7 +142,9 @@ jobs:
           fi
           if ! git rev-parse --verify --quiet "${tag_ref}^{commit}" >/dev/null; then
             if [ "${dry_run}" = "true" ]; then
-              echo "演练模式下 ${TAG} 不存在于本地 tag：跳过来源校验（演练不建 release，不要求 tag 已存在）"
+              # 只跳过「tag 存在性」这一段（演练不建 release，不要求 tag 已存在）；
+              # tag 存在但指向别的提交，下面那段照样会红。
+              echo "演练模式下 ${TAG} 不存在于本地 tag：跳过来源校验的 tag 存在性一段（演练不建 release）"
               exit 0
             fi
             echo "tag ${TAG} 不存在（本地与远端都没有）：真实发布必须先把 tag 推到仓库" >&2
@@ -146,7 +153,8 @@ jobs:
           tag_commit=$(git rev-parse "${tag_ref}^{commit}")
           if [ "${head_commit}" != "${tag_commit}" ]; then
             echo "构建提交与 tag 提交不一致：HEAD=${head_commit}，${TAG}=${tag_commit}" >&2
-            echo "手动发布请把 tag 指到当前 checkout 的提交，或改用 push tag 触发" >&2
+            echo "手动补发请用 gh workflow run release.yml --ref ${TAG}（checkout 该 tag 后再发布），" >&2
+            echo "或按文件头用 gh release create ${TAG} --verify-tag --notes-file ... 补发；不要移动已推的 tag" >&2
             exit 1
           fi
           git fetch --no-tags origin main:refs/remotes/origin/main
@@ -200,6 +208,7 @@ jobs:
         run: |
           set -euo pipefail
           entries=$(tar -tzf "${TGZ}")
+          # 这四个路径与 packages/dsh-skill-github/package.json 的 files 一一对应；改 files 时同步改这里。
           for path in \
             package/package.json \
             package/cordis.patch.yml \
@@ -221,20 +230,52 @@ jobs:
           set -euo pipefail
           node tools/check-parity.mts --require-generated --tag "${TAG}"
 
-      - name: 定位 release notes（--notes-file；缺文件即失败，不退回自动 notes）
+      - name: 定位 release notes（限 docs/release-notes/ 下的已跟踪文件；不满足即失败）
+        id: notes
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         shell: bash
         env:
           NOTES_FILE: ${{ steps.tag.outputs.notes_file }}
         run: |
           set -euo pipefail
-          if [ ! -f "${NOTES_FILE}" ]; then
+          # 只允许仓库内 docs/release-notes/ 下的文件：dispatch 可以传任意路径，
+          # 不加这条限制就能把 .git/config、/etc/passwd 之类当 notes 发到 release 页面上。
+          # 路径归一化不用 realpath（Ubuntu 与 alpine 的参数支持不一致），走 cd + pwd -P + readlink -f。
+          root=$(pwd -P)
+          case "${NOTES_FILE}" in
+            /*) abs="${NOTES_FILE}" ;;
+            *) abs="${root}/${NOTES_FILE}" ;;
+          esac
+          notes_dir=$(dirname "${abs}")
+          notes_base=$(basename "${abs}")
+          resolved_dir=$(cd "${notes_dir}" 2>/dev/null && pwd -P) || {
+            echo "release notes 目录不存在：${notes_dir}" >&2
+            exit 1
+          }
+          abs="${resolved_dir}/${notes_base}"
+          if [ -e "${abs}" ]; then
+            abs=$(readlink -f "${abs}")
+          fi
+          case "${abs}" in
+            "${root}/docs/release-notes/"*) ;;
+            *)
+              echo "release notes 必须在 docs/release-notes/ 下，收到：${NOTES_FILE}" >&2
+              exit 1
+              ;;
+          esac
+          relative="${abs#"${root}/"}"
+          if ! git ls-files --error-unmatch "${relative}" >/dev/null 2>&1; then
+            echo "release notes 必须是已跟踪文件（先提交再打 tag）：${relative}" >&2
+            exit 1
+          fi
+          if [ ! -f "${relative}" ]; then
             echo "找不到 release notes 文件：${NOTES_FILE}" >&2
             echo "按 skills/github/references/release.md 先写 changelog 再打 tag：" >&2
             echo "  docs/release-notes/<tag>.md（写用户会感知到什么，不写 commit 列表）" >&2
             exit 1
           fi
-          echo "release notes：${NOTES_FILE}"
+          echo "path=${relative}" >> "$GITHUB_OUTPUT"
+          echo "release notes：${relative}"
 
       - name: 演练：只把 tgz 作为 workflow artifact 上传（不建 release，不碰远端写）
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
@@ -252,32 +293,43 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
           TGZ: ${{ steps.pack.outputs.tgz }}
-          NOTES_FILE: ${{ steps.tag.outputs.notes_file }}
+          NOTES_PATH: ${{ steps.notes.outputs.path }}
         run: |
           set -euo pipefail
           # 前置检查要分清两件事：release 不存在（继续）与查询本身失败（不继续）。
+          # 判定走 API 的 HTTP 状态码（404 = 不存在），不依赖 gh 的错误文案，换 gh 版本不会误判。
           set +e
-          view_err=$(gh release view "${TAG}" 2>&1 >/dev/null)
-          view_status=$?
+          api_out=$(gh api -i "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>&1)
+          api_status=$?
           set -e
-          if [ "${view_status}" -eq 0 ]; then
+          # 纯 bash 取状态码（不经管道，避免 pipefail 下 awk 提前退出把这一步判成失败）
+          first_line="${api_out%%$'\n'*}"
+          http_code=""
+          if [[ "${first_line}" =~ ^HTTP/[0-9.]+[[:space:]]+([0-9]{3}) ]]; then
+            http_code="${BASH_REMATCH[1]}"
+          fi
+          if [ "${api_status}" -eq 0 ]; then
             echo "同名 release 已存在：${TAG}；本 workflow 不覆盖已有 release" >&2
             echo "notes 写错按 release.md 用 gh release edit 改，不删了重发" >&2
             exit 1
           fi
-          if ! grep -qi 'release not found' <<< "${view_err}"; then
-            echo "查询 release ${TAG} 失败（不是「不存在」，不继续建 release）：" >&2
-            echo "${view_err}" >&2
+          if [ "${http_code}" != "404" ]; then
+            echo "查询 release ${TAG} 失败（HTTP 状态=${http_code:-无响应}，不是 404「不存在」，不继续建 release）：" >&2
+            echo "${api_out:0:600}" >&2
             exit 1
           fi
-          # --verify-tag：远端 tag 不存在就中止（不回退成自动建 tag，避免发错版本）。
-          gh release create "${TAG}" "${TGZ}" --verify-tag --title "${TAG}" --notes-file "${NOTES_FILE}"
+          # 预发布 tag（带 - 后缀）按 prerelease 发，不当正式版；--verify-tag：远端 tag 不存在就中止。
+          create_args=(--verify-tag --title "${TAG}" --notes-file "${NOTES_PATH}")
+          case "${TAG}" in
+            v*-*) create_args+=(--prerelease) ;;
+          esac
+          gh release create "${TAG}" "${TGZ}" "${create_args[@]}"
           {
             echo '### GitHub Release'
             echo ''
             echo "- tag：${TAG}"
             echo "- 资产：$(basename "${TGZ}")"
-            echo "- notes：${NOTES_FILE}"
+            echo "- notes：${NOTES_PATH}"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 演练结论进摘要
