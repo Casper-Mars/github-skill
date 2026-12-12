@@ -31,8 +31,5 @@
     "type": "git",
     "url": "git+https://github.com/Casper-Mars/github-skill.git",
     "directory": "packages/dsh-skill-github"
-  },
-  "publishConfig": {
-    "access": "public"
   }
 }
